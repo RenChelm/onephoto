@@ -2,7 +2,10 @@
 
 A Kivy app for Android that signs in to OneDrive and streams the pictures
 stored there. It gives you your whole drive, lets you pin any folder as the
-one the app opens on, and offers two ways to look at it.
+one the app opens on, and offers two ways to look at it. Pictures can be
+shared, opened in other apps, downloaded or set as the wallpaper, and
+pictures on the phone can be backed up into OneDrive -- from chosen folders,
+or straight from Samsung Gallery's share sheet.
 
 ![folder grid](docs/photos-grid.png)
 
@@ -11,19 +14,116 @@ one the app opens on, and offers two ways to look at it.
 **Folders** — the classic layout. Subfolders and files of the current folder
 as a list; tap a folder to open it, tap a picture to view it full screen.
 
-**Photos** — photo-first. Every folder *and subfolder* underneath the current
-one is flattened onto a single three-per-row grid of rounded square tiles.
-The tiles show folders only, never their contents, each one covered by a
-picture from inside it. Tapping a tile opens just that folder's own pictures —
-its subfolders are not shown again, because they already have tiles of their
-own on the grid.
+**Photos** — the same folder as a vertically scrolling, three-per-row grid
+of rounded squares. Its subfolders come first, each tile covered by a picture
+from inside it with the folder's name underneath and how many pictures it
+holds -- its own and those in all of its subfolders, at any depth. Counts
+climb ("40+ photos") while a large folder is still being counted. Folders
+that hold pictures come first and empty ones last, each group in the chosen
+sort order; **Settings → Folders with pictures first** turns that off. Its own
+pictures follow straight after, starting on a fresh row. Tap a picture to
+view it, or a subfolder to go into it, exactly as in Folders.
 
-Pictures sitting loose in the folder you are browsing have no subfolder of
-their own, so they get a tile at the front of the grid labelled **This
-folder**. Without it they would be unreachable in photo mode.
-
-Switch between the modes with the toggle under the title bar. The choice is
+Switch between the modes with the toggle under the title bar: it only
+changes how the folder you are in looks, not where you are. The choice is
 remembered.
+
+## Sorting
+
+The sort button at the right of the view toggle (also in the ⋮ menu and in
+Settings) offers **Name (A to Z)**, **Name (Z to A)**, **Newest first** and
+**Oldest first**. Names sort the way people read them: case and accents are
+ignored and numbers compare by value, so `IMG_9` comes before `IMG_10`.
+Dates use the time a picture was taken when OneDrive knows it. The order
+applies to both views -- in the photo grid to the subfolders and the
+pictures separately, subfolders always first -- and to the viewer, which
+pages through pictures in the same order as the grid.
+
+## Hiding albums
+
+Long-press an album in Photos view and choose **Hide album**. It disappears
+from the grid; the count next to the view toggle says how many are hidden
+there. **Settings → Hidden albums** lists them and brings any one back.
+Folders view still shows everything, the way a phone's file manager still
+shows folders its gallery hides. The same long press in Folders view offers
+*Hide from Photos view* too.
+
+## Doing things with a picture
+
+The bar along the bottom of the viewer, and the long-press menu on any
+picture, offer:
+
+* **Share** -- Android's share sheet, with the original file.
+* **Open in** -- any app that views pictures: Samsung Gallery, Google Photos
+  and so on.
+* **Edit** -- any app that edits pictures: Samsung's photo editor,
+  Snapseed... The editor saves its result itself; nothing is written back to
+  OneDrive.
+* **Download** -- saves the original into the phone's *Pictures/OnePhoto*,
+  where the gallery shows it. Long-press an album for *Download N photos*,
+  which saves into *Pictures/OnePhoto/<album>*.
+* **Wallpaper** -- home screen, lock screen or both, set directly; or *Crop
+  or use another app…* for the system's "Set as" menu with its cropper.
+
+All of these need the full-size file, so the first use downloads the
+original into the app's cache (the most recent 400 MB are kept, so doing two
+things with the same picture downloads it once). Camera RAW files are set as
+wallpaper through a JPEG that OneDrive renders, because Android cannot
+decode RAW.
+
+## Backing up the phone
+
+Two ways in, both landing in **/Pictures/OnePhoto Backup** (changeable in
+Settings), with one subfolder per phone album -- *Camera*, *Screenshots*,
+*WhatsApp Images* stay apart in OneDrive too.
+
+**From Samsung Gallery** (or any app): select pictures, tap **Share** and
+choose **Back up to OneDrive**. OnePhoto copies them into a private outbox
+straight away -- the permission to read shared files only lasts while the
+app is open -- and uploads from there. If the upload is interrupted, what is
+left goes up the next time the app runs.
+
+**Chosen folders**: **Settings → Folders on this phone** lists every folder
+on the phone that holds pictures or videos; tick the ones to back up. Then
+**Back up now**, or leave **Back up when OnePhoto opens** on and new pictures
+go up whenever the app is opened (at most every ten minutes, and by default
+only on Wi-Fi). The first visit to that screen asks for Android's *Photos and
+videos* permission.
+
+Ticking a folder asks where in OneDrive it should go: the usual backup
+folder (*/Pictures/OnePhoto Backup/Camera*), or a OneDrive folder of your
+own choosing -- say */Photos/Phone camera*, which the files then go straight
+into. Until you answer, that folder is not backed up at all, neither by
+**Back up now** nor automatically. Each ticked folder shows where it goes
+("Goes to …"); tap the pencil beside it to change that. Changing a folder's destination uploads its
+files to the new place on the next backup.
+
+Nothing is uploaded twice. The app remembers what it uploaded, and before
+each upload it checks whether OneDrive already holds a file of that name and
+size -- so reinstalling the app, or sharing the same picture twice, does not
+produce duplicates. Once the app's copy of the drive is ready (see below),
+that check is made against the copy instead of a request per file. A
+*different* file with the same name is uploaded alongside the existing one
+under a new name, never over it. Files keep their
+own timestamps.
+
+**The Backup screen** -- the upload button at the top of the main screen,
+or **Settings → Backup progress** -- shows the run as it happens: an overall
+progress bar, files and megabytes done, the upload speed and the time left,
+a row with its own progress bar and speed for each file going up, how many
+are still waiting, and the files finished lately with how long each took.
+Its button starts or stops a backup, and **Folders** chooses what is backed
+up. The upload button on the main screen turns blue while a backup runs.
+
+Up to three files upload at once, in pieces of 10 MiB: a large photo mostly
+spends its time sending data, but every file also waits on round trips to
+OneDrive, and a small one (a screenshot, a messaging app's picture) does
+little else -- while one waits, another sends.
+
+Backup needs permission to add files to OneDrive, which sign-ins made before
+it existed were never asked for. Those keep working read-only; the first
+backup takes the user through sign-in once more to approve the extra
+permission (with a *Not now*), then carries on.
 
 ## Choosing the folder that opens on startup
 
@@ -56,7 +156,8 @@ your own. You register one free app, once:
 5. On that same **Authentication** page, scroll to **Advanced settings** and
    set **Allow public client flows** to **Yes**. Save.
 6. Under **API permissions** add Microsoft Graph *delegated* permissions
-   `Files.Read.All` and `User.Read`.
+   `Files.Read.All`, `Files.ReadWrite` and `User.Read`. `Files.ReadWrite` is
+   what backup uses to add files; it only reaches the user's own drive.
 7. Copy the **Application (client) ID** from the overview page into
    `onephoto/app_id.py`:
 
@@ -80,8 +181,9 @@ asking for an ID — useful while developing, not something to ship.
   sign-in and they are through.
 * **Work or school accounts** — usually works, but three things outside the
   app can stop it: tenants using the default risk-based step-up consent will
-  want an admin to approve, because `Files.Read.All` is beyond the basic
-  sign-in permissions and your registration is an unverified publisher; some
+  want an admin to approve, because `Files.Read.All` and `Files.ReadWrite`
+  are beyond the basic sign-in permissions and your registration is an
+  unverified publisher; some
   tenants disable user consent entirely; and some Conditional Access policies
   block the device code flow specifically. Completing publisher verification
   on the registration addresses the first.
@@ -112,9 +214,17 @@ default when testing.
 On a desktop, for development:
 
 ```sh
-python -m venv kivyenv && kivyenv/bin/pip install -r requirements.txt
+python3.12 -m venv kivyenv && kivyenv/bin/pip install -r requirements.txt
 ONEPHOTO_CLIENT_ID=your-application-client-id kivyenv/bin/python main.py
 ```
+
+Use Python 3.12 for `kivyenv`, whatever the system's `python3` is: Kivy 2.3.1
+and the Cython 0.29 that python-for-android's recipes need are what this
+project is built and tested with, and both predate 3.14. A venv only links to
+the interpreter that made it, so when the OS upgrades that interpreter to a
+new minor version the venv silently breaks (`No module named 'kivy'`). A
+uv-managed Python (`uv python install 3.12`) avoids that, because the OS never
+upgrades it.
 
 Building the Android package:
 
@@ -123,6 +233,14 @@ kivyenv/bin/pip install buildozer Cython   # Cython<3; p4a recipes need it
 tools/build-apk.sh                         # APK lands in bin/
 tools/build-apk.sh debug deploy run        # build, install and start on a device
 ```
+
+Three Android pieces live in `tools/android/` and are wired up from
+`buildozer.spec`: `intent_filters.xml` puts the app in the share sheet as
+*Back up to OneDrive*; `p4a_hook.py` adds a FileProvider to the manifest
+(python-for-android's template has no option for a `<provider>`), which is
+how Share, Open in, Edit and "Set as" hand files to other apps; and the
+spec pulls in `androidx.core` for that provider. The spec also explains each
+permission the app asks for.
 
 Use the script rather than calling buildozer directly. p4a re-runs
 `python -m venv venv` over its build venv at the start of every build, which
@@ -135,6 +253,21 @@ The first build succeeds and every rebuild fails. The script deletes that
 venv, and additionally pins pip to the version `ensurepip` bundles so p4a's
 `pip install -U pip` becomes a no-op and the two releases can never mix. It
 also puts `kivyenv/bin` on PATH, which is where buildozer finds `cython`.
+
+The script exports `VIRTUAL_ENV` too, for a trap worth knowing about if you
+ever do call buildozer yourself. Buildozer decides whether it is inside a
+virtualenv purely by looking for that variable, which only `activate` sets --
+running `kivyenv/bin/buildozer` directly leaves it unset. Believing itself
+outside a venv, buildozer installs p4a's build dependencies with `pip install
+--user`, and pip refuses a `--user` install from inside a venv:
+
+```
+ERROR: Can not perform a '--user' install. User site-packages are not
+visible in this virtualenv.
+```
+
+Exporting the variable makes the script work from an unactivated shell.
+Calling buildozer by hand needs `source kivyenv/bin/activate` first.
 
 `charset-normalizer` is capped at `<3.4` in the requirements for a related
 reason: p4a resolves dependencies against Android platform tags, so it picks
@@ -156,7 +289,7 @@ sudo apt install -y git zip unzip openjdk-17-jdk autoconf libtool libtool-bin \
 Both run headless against a fake OneDrive and never touch the network:
 
 ```sh
-kivyenv/bin/python tools/selftest.py          # 38 functional checks
+kivyenv/bin/python tools/selftest.py          # 251 functional checks
 kivyenv/bin/python tools/preview.py preview/  # screenshots of every screen
 kivyenv/bin/python tools/make_assets.py       # regenerate icon + presplash
 ```
@@ -164,52 +297,134 @@ kivyenv/bin/python tools/make_assets.py       # regenerate icon + presplash
 ## How it is put together
 
 ```
-main.py                 app shell, screen manager, Android back key
+main.py                 app shell, screen manager, Android back key,
+                        incoming shares, automatic backup
 onephoto/
-  auth.py               OAuth device code flow, token cache and refresh
-  graph.py              Microsoft Graph client; the breadth-first folder walk
-                        behind photo mode
-  cache.py              disk thumbnail cache + download threads
+  auth.py               OAuth device code flow, token cache and refresh,
+                        granted scopes (read-only vs. write)
+  graph.py              Microsoft Graph client; folder listings and covers;
+                        downloads and chunked uploads
+  cache.py              disk thumbnail cache + download threads; the folder
+                        listing cache
+  driveindex.py         the drive's tree kept on the device through Graph's
+                        change feed: listings and picture counts from memory
+  sorting.py            the sort orders and natural name order
+  transfers.py          full-size originals on demand; saving to the phone
+  backup.py             the backup worker: outbox, chosen folders, dedupe
+  localmedia.py         the phone's own folders (MediaStore / a directory)
+  droid.py              everything pyjnius: intents, FileProvider URIs,
+                        wallpaper, MediaStore, permissions
   app_id.py             the client id baked in at build time
-  config.py             JSON settings (startup folder, view mode, client id)
-  device.py             Android intents, clipboard, formatting helpers
+  config.py             JSON settings (startup folder, view mode, sort,
+                        hidden albums, backup choices, client id)
+  device.py             opening links, clipboard, formatting helpers
   theme.py              the dark palette and metrics
   ui/
     browser.py          the main screen: both view modes
-    viewer.py           full-screen pager with double-tap zoom
-    settings.py         settings and the startup-folder picker
-    login.py            device-code sign-in
+    viewer.py           full-screen pager with double-tap zoom and actions
+    actions.py          share / open / edit / download / wallpaper
+    settings.py         settings and the folder picker
+    devicefolders.py    choosing phone folders to back up
+    login.py            device-code sign-in (and approving write access)
     tiles.py            RecycleView cells: folder tiles, photo tiles, rows
     widgets.py          icons, rounded images, bars, buttons, toasts
     base.py             screen base class and the bottom sheet
 tools/                  offline preview, self-test, asset generation
+  android/              share-sheet intent filters, FileProvider build hook
 ```
 
 Some details worth knowing:
 
-* **Streaming, not syncing.** Nothing is downloaded whole. Grids ask Graph for
-  400 px server-rendered thumbnails and the viewer for 1600 px ones, so
-  flicking through a folder costs kilobytes rather than megabytes. Everything
-  fetched is cached on disk (300 MB, least-recently-used eviction, clearable
-  from Settings).
-* **One listing per folder.** The photo-mode walk is breadth-first and lists
-  each folder exactly once; that single listing yields its subfolders, its
-  photo count and its cover picture. Tiles appear as soon as their parent is
-  read and gain covers a moment later, so the grid fills in progressively
-  instead of blocking.
-* **Large drives.** The walk stops at 1500 folders or 12 levels deep, which
-  keeps a pathological drive from hanging the screen. Folder mode is never
-  limited.
+* **Streaming, not syncing.** Nothing is downloaded whole until you ask for
+  it (share, download, wallpaper). Grids ask Graph for 400 px server-rendered
+  thumbnails and the viewer for 1600 px ones, so flicking through a folder
+  costs kilobytes rather than megabytes. Everything fetched is cached in the
+  app's cache folder, which Android can reclaim: 300 MB for thumbnails and a
+  separate 200 MB for full-screen pictures, so flicking through photos never
+  pushes the grid out. Least-recently-used files go first, whenever a cache
+  passes its cap; Settings clears both. Downloads reuse their connections,
+  and thumbnails OneDrive cannot make are remembered rather than asked for
+  on every launch.
+* **One size stands in for another.** The list reuses a grid thumbnail that
+  is already here rather than download a smaller one, a grid tile shows the
+  list's small thumbnail until its own arrives, and the viewer starts from
+  whichever thumbnail it has.
+* **Smooth scrolling.** Tiles check an in-memory record of what is on disk
+  rather than the disk itself, and moving a tile shifts its drawing instead
+  of rebuilding it. Decoded thumbnails are kept for ten minutes; only the
+  last few full-screen pictures stay decoded, which keeps memory in check.
+* **Paint first, check second.** Every folder listing is kept on the device.
+  Opening a folder paints what was there last time at once and the fresh
+  listing replaces it when it arrives; offline, the saved copy simply stays
+  up. Going back returns to where you had scrolled.
+* **The picture on screen loads first.** The thumbnail cache serves the
+  newest request first, so the viewer asks for the neighbours before the
+  picture on screen, and asks for two pictures further on before either, so
+  the next swipes are usually already on disk. Kivy's image loader is also
+  allowed to decode and upload more pictures per frame than its default
+  two, so a grid fills in at once instead of in stripes.
+* **The drive on the device.** In the background the app keeps a copy of
+  the drive's tree -- names, sizes, dates, which items are pictures, but no
+  picture data -- using OneDrive's change feed. The first sync pages through
+  every item once, up to 999 at a time (resuming where it stopped if
+  interrupted); after that a sync asks only for what changed, usually one
+  small request. Once it is ready, a folder opens straight from the copy -- it is loaded as the app
+  starts, so the first screen uses it too -- while a check for changes
+  (at most every 15 seconds) runs behind it; if that check changes
+  anything in the folder on screen, the folder redraws itself. Picture
+  counts for a whole subtree are worked out in memory with no requests at
+  all, and remembered until something below the folder changes. The copy is kept in memory and
+  stored in SQLite, one compact row per item, so every sync that finds
+  changes saves them straight away by writing just those rows. The file is
+  compacted when deletions have left much of it empty. A hundred thousand
+  items take about 10 MB on disk and 30 MB of memory. Until the first sync finishes,
+  or if OneDrive stops accepting the saved change link (then the copy is
+  rebuilt), folders are listed the ordinary way described below. Signing
+  out or clearing the cache in Settings deletes the copy.
+* **Counts without blocking.** Without the drive copy, each subfolder's
+  whole tree is listed in the background, breadth-first and one level of
+  every tree at a time, with each folder listed exactly once, for its picture count and
+  cover. Tiles appear with the folder's own listing and their counts climb
+  as levels come in. Finished counts are saved, so a folder seen before
+  shows its counts at once, and a folder listed in the last three minutes
+  is not listed again -- going one folder deeper reuses what the parent's
+  count just listed. **Reload** in the ⋮ menu counts everything afresh. At
+  most 2000 folders are listed per screen, after which a count stays at
+  "N+ photos". New counts update their tiles in place; the pictures are
+  sorted once per listing, not at every update.
 * **Icons are drawn, not fonts.** Every glyph is canvas geometry, so nothing
   depends on which fonts a device happens to ship.
 
+## Measuring performance
+
+**Settings → Diagnostics → Performance log** records how long things take on
+the device: startup, every folder load (and whether it came from the drive
+copy or the network, and how many requests it made), subfolder counts, view
+switches, drive copy syncs, backup runs, and -- summed every ten seconds --
+network requests, thumbnail downloads, decoding, full-screen pictures and
+frames (how many ran slow, and the worst). It holds timings and counts only:
+no names of files, folders or accounts, and no addresses. **Send
+performance log** hands the file to any app that shares text; it trims
+itself at 2 MB. Lines look like:
+
+```
+    4.735 folder.loaded depth=2 files=2 folders=2 mode=photos ms=22.8 requests=1 source=index
+    9.699 frames n=964 slow=10 worst_ms=1017.4 screen=browser
+    9.699 summary request.children.ms n=13 avg=22.3 max=27.5
+```
+
 ## Limits
 
-* Read-only: the app cannot upload, rename or delete.
-* Videos are listed in folder mode but are not playable in the viewer.
-* Photo mode flattens the subtree of the folder you are in. To flatten a
-  different part of the drive, open that folder (in either mode) and the grid
-  follows.
+* Backup adds files; nothing in the app renames, moves or deletes anything in
+  OneDrive or on the phone.
+* Backup runs while the app is open (and for a while after it goes to the
+  background). There is no background service, so a phone that never opens
+  the app never backs up; shared items left in the outbox go up next time.
+* Videos are listed in folder mode and backed up, but are not playable in the
+  viewer.
+* The self-test and preview run the Android-only code (`droid.py`) through
+  its desktop fallbacks; sharing, MediaStore, the wallpaper and incoming
+  shares are only exercised on a device.
 
 ## License
 

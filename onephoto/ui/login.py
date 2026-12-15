@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 renchelm
-"""Sign-in screen driving the OAuth device code flow."""
+"""Sign-in screen driving the OAuth device code flow.
+
+It also serves a second purpose: when a session that can only read is asked
+to back something up, the same flow runs again to approve the extra
+permission (see auth.py).  That "upgrade" mode says why it is there, offers
+"Not now", and returns to where the user was instead of the startup folder.
+"""
 
 import threading
 
@@ -31,6 +37,7 @@ class LoginScreen(Page):
         self._poll_event = None
         self._stop = threading.Event()
         self._asking_for_id = False
+        self.upgrading = False         # approving write access for backup
 
         scroll = ScrollView(do_scroll_x=False)
         root = BoxLayout(orientation="vertical", padding=(dp(24), dp(28)),
@@ -47,6 +54,11 @@ class LoginScreen(Page):
                              font_size=T.FONT_MD, size_hint_y=None,
                              height=dp(26)))
         root.add_widget(Widget(size_hint_y=None, height=dp(10)))
+
+        self.notice = Body(text="", halign="center", color=T.TEXT,
+                           font_size=T.FONT_SM, size_hint_y=None, height=0,
+                           opacity=0)
+        root.add_widget(self.notice)
 
         # -- client id (only needed until one is stored) --------------------
         self.client_box = BoxLayout(orientation="vertical", spacing=dp(8),
@@ -103,6 +115,11 @@ class LoginScreen(Page):
         self.kind_button.bind(on_release=lambda *_a: self.toggle_account_kind())
         root.add_widget(self.kind_button)
 
+        self.later_button = RoundedButton(text="Not now", outline=True,
+                                          opacity=0, disabled=True, height=0)
+        self.later_button.bind(on_release=lambda *_a: self._later())
+        root.add_widget(self.later_button)
+
         scroll.add_widget(root)
         self.add_widget(scroll)
 
@@ -146,6 +163,38 @@ class LoginScreen(Page):
             else self.app.prefs.get("client_id", "")
         self._show_client_box(needs_id)
         self._reset()
+        self._sync_upgrade()
+
+    def start_upgrade(self, reason=""):
+        """Next visit asks to approve write access rather than to sign in."""
+        self.upgrading = True
+        self.notice.text = reason or (
+            "To back up pictures, OnePhoto needs permission to add files "
+            "to your OneDrive. Sign in once more to approve it.")
+
+    def _sync_upgrade(self):
+        on = self.upgrading
+        self.notice.height = dp(58) if on else 0
+        self.notice.opacity = 1 if on else 0
+        self.later_button.height = dp(44) if on else 0
+        self.later_button.opacity = 1 if on else 0
+        self.later_button.disabled = not on
+        if on:
+            self.primary.text = "Approve with Microsoft"
+
+    def _later(self):
+        self.cancel()
+        self.upgrading = False
+        self.app.write_access_declined()
+
+    def handle_back(self):
+        # Approving write access was a detour: back means "Not now".  On the
+        # real sign-in screen there is nothing behind it, so back leaves the
+        # app the way it does from any app's first screen.
+        if self.upgrading:
+            self._later()
+            return True
+        return False
 
     def on_leave(self, *_args):
         self.cancel()
@@ -235,6 +284,10 @@ class LoginScreen(Page):
         self.status.color = T.TEXT_DIM
         self.status.text = "Signed in."
         self.primary.text = "Signed in"
+        if self.upgrading:
+            self.upgrading = False
+            self.app.on_write_access_granted()
+            return
         self.app.on_signed_in()
 
     def _fail(self, message):

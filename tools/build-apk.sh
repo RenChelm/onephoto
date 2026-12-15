@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Build the Android package.
 #
-# Three things this handles that a bare `buildozer android debug` does not.
+# Four things this handles that a bare `buildozer android debug` does not.
 #
 # 1. python-for-android runs `python -m venv venv` over its build venv at the
 #    start of every run.  On the second and later runs that re-seeds
@@ -19,6 +19,13 @@
 #    pip, so it leaves the project's own requirements alone.
 #
 # 3. buildozer looks for `cython` on PATH, and ours lives in kivyenv/bin.
+#
+# 4. buildozer decides whether it is running inside a virtualenv purely by
+#    looking for a VIRTUAL_ENV environment variable, which only `activate`
+#    sets.  Without it, it installs p4a's build dependencies with
+#    `pip install --user`, and pip refuses a --user install inside a venv:
+#        ERROR: Can not perform a '--user' install.
+#    Exporting it lets the script work from an unactivated shell.
 #
 # Usage:  tools/build-apk.sh                       -> debug APK into bin/
 #         tools/build-apk.sh release               -> release build
@@ -48,6 +55,9 @@ fi
 
 PATH="$(pwd)/kivyenv/bin:$PATH"
 export PATH
+
+VIRTUAL_ENV="$(pwd)/kivyenv"
+export VIRTUAL_ENV
 
 echo "==> buildozer android $*"
 exec buildozer android "$@"

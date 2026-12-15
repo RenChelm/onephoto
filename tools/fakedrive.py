@@ -2,19 +2,23 @@
 # Copyright (C) 2026 renchelm
 """An offline stand-in for OneDrive, shared by the preview and self-test.
 
-It subclasses the real GraphClient and ImageCache and replaces only the two
-network seams -- listing children and fetching bytes -- so folder walking,
-caching, layout and rendering all run the real code paths.
+It subclasses the real GraphClient and ImageCache and replaces only the
+network seams -- listing children, fetching bytes and the HTTP session -- so
+folder listings, listing caches, uploads, downloads, layout and rendering all
+run the real code paths.
 """
 
 import os
 import shutil
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import unquote
 
+from onephoto import perf
 from onephoto.cache import ImageCache
-from onephoto.graph import DriveItem, GraphClient
+from onephoto.graph import DriveItem, GraphClient, GraphError
 
 WORK = tempfile.mkdtemp(prefix="onephoto-fake-")
 
@@ -111,25 +115,253 @@ def build_sample(with_images=True):
     return children, sources
 
 
+class FakeResponse:
+    def __init__(self, status, payload=None, body=b"", headers=None):
+        self.status_code = status
+        self._payload = payload
+        self._body = body
+        self.headers = dict(headers or {})
+        if body:
+            self.headers.setdefault("Content-Length", str(len(body)))
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no JSON")
+        return self._payload
+
+    def iter_content(self, size):
+        for start in range(0, len(self._body), size):
+            yield self._body[start:start + size]
+
+    def close(self):
+        pass
+
+
+class FakeHTTP:
+    """Stands in for requests.Session on the Graph and upload hosts.
+
+    Serves item lookups by path, upload sessions (checking every
+    Content-Range the way OneDrive does) and file contents for downloads.
+    """
+
+    def __init__(self, sources=None):
+        self.files = {}              # drive path -> bytes
+        self.meta = {}               # drive path -> upload item properties
+        self.sources = sources or {} # item id -> local file for downloads
+        self.sessions = {}
+        self.ranges = []             # every Content-Range received
+        self.fail_paths = set()      # uploads to these paths answer 500
+        self._lock = threading.Lock()
+        self._next = 0
+
+    @staticmethod
+    def _drive_path(url):
+        tail = url.split("/me/drive/root:", 1)[1]
+        return unquote(tail.split(":", 1)[0])
+
+    def request(self, method, url, headers=None, params=None, json=None,
+                timeout=None, **_kwargs):
+        if "/me/drive/root:" in url and url.endswith(":/createUploadSession"):
+            path = self._drive_path(url)
+            with self._lock:
+                self._next += 1
+                sid = str(self._next)
+                self.sessions[sid] = {"path": path, "data": bytearray(),
+                                      "item": (json or {}).get("item", {})}
+            return FakeResponse(200, {"uploadUrl": "fake://upload/" + sid})
+        if "/me/drive/root:" in url and method == "GET":
+            path = self._drive_path(url)
+            with self._lock:
+                data = self.files.get(path)
+            if data is None:
+                return FakeResponse(404, {"error": {"code": "itemNotFound"}})
+            return FakeResponse(200, _item_json(path, data))
+        if method == "GET" and "/items/" in url and url.endswith("/content"):
+            item_id = url.split("/items/", 1)[1].split("/", 1)[0]
+            source = self.sources.get(item_id)
+            if not source:
+                return FakeResponse(404, {"error": {"code": "itemNotFound"}})
+            with open(source, "rb") as fh:
+                return FakeResponse(200, body=fh.read())
+        return FakeResponse(400, {"error": {"message": "fake: %s %s"
+                                            % (method, url)}})
+
+    def put(self, url, data=None, headers=None, timeout=None):
+        if hasattr(data, "read"):
+            # As requests would: read the body a block at a time.
+            blocks = []
+            while True:
+                block = data.read(16384)
+                if not block:
+                    break
+                blocks.append(block)
+            data = b"".join(blocks)
+        sid = url.rsplit("/", 1)[1]
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None:
+            return FakeResponse(404, {"error": {"code": "itemNotFound"}})
+        if session["path"] in self.fail_paths:
+            return FakeResponse(500, {"error": {"code": "generalException"}})
+        content_range = headers["Content-Range"]
+        self.ranges.append(content_range)
+        spec, total = content_range.split(" ", 1)[1].split("/")
+        start, end = (int(n) for n in spec.split("-"))
+        if start != len(session["data"]) or end - start + 1 != len(data):
+            return FakeResponse(416, {"error": {"code": "invalidRange"}})
+        session["data"] += data
+        if len(session["data"]) < int(total):
+            return FakeResponse(202, {"nextExpectedRanges":
+                                      ["%d-" % len(session["data"])]})
+        path = session["path"]
+        with self._lock:
+            if path in self.files and session["item"].get(
+                    "@microsoft.graph.conflictBehavior") == "rename":
+                stem, ext = os.path.splitext(path)
+                counter = 1
+                while "%s %d%s" % (stem, counter, ext) in self.files:
+                    counter += 1
+                path = "%s %d%s" % (stem, counter, ext)
+            self.files[path] = bytes(session["data"])
+            self.meta[path] = session["item"]
+            self.sessions.pop(sid, None)
+        return FakeResponse(201, _item_json(path, self.files[path]))
+
+    def delete(self, url, timeout=None):
+        self.sessions.pop(url.rsplit("/", 1)[1], None)
+        return FakeResponse(204)
+
+
+def _item_json(path, data):
+    return {"id": "up-" + path, "name": path.rsplit("/", 1)[-1],
+            "size": len(data), "file": {"mimeType": "image/jpeg"}}
+
+
 class FakeGraph(GraphClient):
     """The real client with its HTTP listing swapped for the sample tree."""
 
-    def __init__(self, children, latency=0.02):
+    def __init__(self, children, latency=0.02, listings=None, sources=None):
         self.auth = None
-        self.session = None
+        self.listings = listings
+        self.session = FakeHTTP(sources)
+        self.upload_http = self.session
         self.latency = latency
         self.children = children
         self.calls = []
+        self.offline = False
         self.pool = ThreadPoolExecutor(max_workers=4)
+        self._listed_at = {}
+        self.index = None
+        self._force_index_check = False
+        self._big_pages = True
+        # The change feed: every change made through add_item, remove_item
+        # or move_item is logged with a version, and a deltaLink names the
+        # version it was handed out at.
+        self.delta_calls = []
+        self.delta_log = []
+        self.delta_version = 0
+        self.delta_page_size = 7
+        self.delta_expired = False       # the next deltaLink answers 410
+        self.delta_fail_after = None     # first sync fails after N pages
+        self._snapshot = None
 
     def headers(self):
         return {}
 
-    def list_children(self, item_id, select=None, cancel=None):
+    def _fetch_children(self, item_id, select=None, cancel=None):
         self.calls.append(item_id)
+        started = time.time()
         if self.latency:
             time.sleep(self.latency)
-        return [DriveItem(raw) for raw in self.children.get(item_id, [])]
+        if self.offline:
+            perf.log.request("children", time.time() - started)
+            raise GraphError("Network error: offline")
+        perf.log.request("children", time.time() - started, 200)
+        return ([DriveItem(raw) for raw in self.children.get(item_id, [])],
+                True)
+
+    # -- the change feed ---------------------------------------------------
+    ROOT = "root-id"                 # the drive root's (opaque) item id
+
+    def _parent_of(self, item_id):
+        for folder_id, kids in self.children.items():
+            if any(kid["id"] == item_id for kid in kids):
+                return folder_id
+        return None
+
+    def _with_parent(self, raw, folder_id):
+        raw = dict(raw)
+        reference = dict(raw.get("parentReference") or {})
+        reference["id"] = self.ROOT if folder_id == "root" else folder_id
+        raw["parentReference"] = reference
+        return raw
+
+    def _all_items(self):
+        items = [{"id": self.ROOT, "name": "root", "root": {},
+                  "folder": {"childCount": len(self.children["root"])}}]
+        pending = ["root"]
+        while pending:
+            folder_id = pending.pop(0)
+            for kid in self.children.get(folder_id, []):
+                items.append(self._with_parent(kid, folder_id))
+                if kid.get("folder") is not None:
+                    pending.append(kid["id"])
+        return items
+
+    def delta_page(self, url=None):
+        self.delta_calls.append(url)
+        perf.log.request("delta", 0, 200)
+        if self.latency:
+            time.sleep(self.latency)
+        if self.offline:
+            raise GraphError("Network error: offline")
+        size = self.delta_page_size
+        if url is None or url.startswith("fake-next:"):
+            offset = 0 if url is None else int(url.split(":")[1])
+            if url is None or self._snapshot is None:
+                self._snapshot = (self._all_items(), self.delta_version)
+            items, version = self._snapshot
+            if self.delta_fail_after is not None and \
+                    offset >= self.delta_fail_after * size:
+                raise GraphError("Network error: dropped")
+            page = items[offset:offset + size]
+            if offset + size < len(items):
+                return {"value": page,
+                        "@odata.nextLink": "fake-next:%d" % (offset + size)}
+            return {"value": page,
+                    "@odata.deltaLink": "fake-delta:%d" % version}
+        if self.delta_expired:
+            error = GraphError("Resync required.")
+            error.status = 410
+            raise error
+        since = int(url.split(":")[1])
+        return {"value": [raw for version, raw in self.delta_log
+                          if version > since],
+                "@odata.deltaLink": "fake-delta:%d" % self.delta_version}
+
+    def _log(self, raw):
+        self.delta_version += 1
+        self.delta_log.append((self.delta_version, raw))
+
+    def add_item(self, folder_id, raw):
+        self.children.setdefault(folder_id, []).append(raw)
+        if raw.get("folder") is not None:
+            self.children.setdefault(raw["id"], [])
+        self._log(self._with_parent(raw, folder_id))
+
+    def remove_item(self, item_id):
+        folder_id = self._parent_of(item_id)
+        self.children[folder_id] = [k for k in self.children[folder_id]
+                                    if k["id"] != item_id]
+        self._log({"id": item_id, "deleted": {}})
+
+    def move_item(self, item_id, new_folder_id):
+        folder_id = self._parent_of(item_id)
+        raw = next(k for k in self.children[folder_id] if k["id"] == item_id)
+        self.children[folder_id] = [k for k in self.children[folder_id]
+                                    if k["id"] != item_id]
+        self.children[new_folder_id].append(raw)
+        self._log(self._with_parent(raw, new_folder_id))
 
     def get_item(self, item_id):
         return DriveItem({"id": item_id, "name": item_id,
@@ -157,6 +389,8 @@ class FakeCache(ImageCache):
         target = self.path_for(key)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         shutil.copyfile(source, target)
+        self._stored(target, os.path.getsize(target))
+        perf.log.request(self.perf_kind, 0, 200)
         return target
 
 
@@ -164,6 +398,14 @@ class FakeAuth:
     client_id = "preview"
     signed_in = True
     account = {}
+
+    def __init__(self, can_write=True):
+        self.granted = (["Files.Read.All", "Files.ReadWrite", "User.Read"]
+                        if can_write else ["Files.Read.All", "User.Read"])
+
+    @property
+    def can_write(self):
+        return "Files.ReadWrite" in self.granted
 
     def access_token(self, force_refresh=False):
         return "preview-token"
