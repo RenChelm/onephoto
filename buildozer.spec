@@ -11,7 +11,7 @@ source.include_patterns = assets/*
 source.exclude_dirs = tools, tests, bin, preview, .buildozer, kivyenv, __pycache__
 source.exclude_patterns = *.pyc, *.log, preview/*
 
-version = 0.1.0
+version = 0.2.0
 
 # openssl + certifi give requests a working TLS stack on device; the android
 # recipe provides the activity bindings used to open the sign-in page.
