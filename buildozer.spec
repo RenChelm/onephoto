@@ -11,10 +11,12 @@ source.include_patterns = assets/*
 source.exclude_dirs = tools, tests, bin, preview, .buildozer, kivyenv, __pycache__
 source.exclude_patterns = *.pyc, *.log, preview/*
 
-version = 1.0.0
+version = 0.1.0
 
 # openssl + certifi give requests a working TLS stack on device; the android
 # recipe provides the activity bindings used to open the sign-in page.
+# sqlite3 is not part of p4a's Python unless asked for: the drive index
+# (onephoto/driveindex.py) stores the drive's tree in it.
 # charset-normalizer is capped deliberately, and with "<" rather than "==".
 # p4a resolves dependencies by running `pip --dry-run --platform=android_24_
 # ...`, so for requests it picks PyPI's official Android wheel and writes
@@ -25,7 +27,7 @@ version = 1.0.0
 # The cap has to be "<": p4a splits requirements on "==" and strips the
 # version into an environment variable before the resolver ever sees it, so
 # an "==" pin silently has no effect on what gets resolved.
-requirements = python3,kivy==2.3.1,openssl,certifi,requests,urllib3,idna,charset-normalizer<3.4,android
+requirements = python3,kivy==2.3.1,openssl,sqlite3,certifi,requests,urllib3,idna,charset-normalizer<3.4,android
 
 presplash.filename = %(source.dir)s/assets/presplash.png
 icon.filename = %(source.dir)s/assets/icon.png
@@ -38,8 +40,26 @@ fullscreen = 0
 #
 android.presplash_color = #101014
 
-# The app only ever reads from the network; nothing else is needed.
-android.permissions = INTERNET, ACCESS_NETWORK_STATE
+# INTERNET / ACCESS_NETWORK_STATE: OneDrive, and "Only on Wi-Fi" backups.
+# SET_WALLPAPER: "Set as wallpaper" (granted at install, no prompt).
+# READ_MEDIA_IMAGES / READ_MEDIA_VIDEO (Android 13+) and READ_EXTERNAL_STORAGE
+# (Android 12 and older): reading the phone folders chosen for backup; asked
+# for only when the user opens that screen.
+# WRITE_EXTERNAL_STORAGE: saving downloads on Android 9 and older; Android 10+
+# saves through MediaStore, which needs no permission.
+android.permissions = INTERNET, ACCESS_NETWORK_STATE, SET_WALLPAPER, READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, (name=android.permission.READ_EXTERNAL_STORAGE;maxSdkVersion=32), (name=android.permission.WRITE_EXTERNAL_STORAGE;maxSdkVersion=28)
+
+# Appear in the share sheet as "Back up to OneDrive" for pictures and videos,
+# which is how Samsung Gallery hands its pictures over.
+android.manifest.intent_filters = tools/android/intent_filters.xml
+
+# Share / Open in / Set as give other apps content:// URIs through androidx's
+# FileProvider.  1.13.1 is the newest androidx.core that builds against
+# android.api = 34.  The hook adds the <provider> element to the manifest,
+# which p4a's template has no option for.
+android.gradle_dependencies = androidx.core:core:1.13.1
+android.enable_androidx = True
+p4a.hook = tools/android/p4a_hook.py
 
 android.api = 34
 android.minapi = 24

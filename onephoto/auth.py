@@ -7,6 +7,14 @@ view and no custom URL scheme registration -- the phone shows a short code,
 the user types it at https://microsoft.com/devicelogin and the app polls for
 the resulting tokens.  Refresh tokens are cached so sign-in survives
 restarts.
+
+Write access arrived after the first release, so a token may carry either
+the original read-only grant or the newer one that can also add files.  The
+scopes Microsoft actually granted are recorded with the token and every
+refresh asks for exactly those: asking an old grant for a scope it never
+consented to is answered with ``invalid_grant``, which would sign the user
+out.  Backup checks :attr:`Authenticator.can_write` and, when it is false,
+sends the user through sign-in once more to approve the extra permission.
 """
 
 import json
@@ -18,7 +26,13 @@ import time
 import requests
 
 AUTH_HOST = "https://login.microsoftonline.com"
-SCOPES = ["offline_access", "Files.Read.All", "User.Read"]
+# What a new sign-in asks for.  Files.ReadWrite covers backing pictures up
+# into the user's own drive; Files.Read.All is kept for reading.
+SCOPES = ["offline_access", "Files.Read.All", "Files.ReadWrite", "User.Read"]
+# What every sign-in before backup existed was granted.  A token with no
+# record of its scopes is assumed to have exactly these.
+READ_ONLY_SCOPES = ["offline_access", "Files.Read.All", "User.Read"]
+_WRITE_SCOPES = {"files.readwrite", "files.readwrite.all"}
 # Refresh a little early so a long request never dies on a stale token.
 EXPIRY_SKEW = 120
 
@@ -40,6 +54,7 @@ class Authenticator:
         self._access_token = None
         self._expires_at = 0.0
         self._refresh_token = None
+        self.granted = []              # scope names Microsoft granted
         self.account = {}
         self._load()
 
@@ -62,10 +77,12 @@ class Authenticator:
         self._refresh_token = blob.get("refresh_token")
         self._access_token = blob.get("access_token")
         self._expires_at = blob.get("expires_at", 0)
+        self.granted = list(blob.get("scopes") or [])
         self.account = blob.get("account", {}) or {}
         # A token cached for a different app registration is useless.
         if blob.get("client_id") and blob["client_id"] != self.client_id:
             self._refresh_token = self._access_token = None
+            self.granted = []
             self.account = {}
 
     def _store(self):
@@ -74,6 +91,7 @@ class Authenticator:
             "refresh_token": self._refresh_token,
             "access_token": self._access_token,
             "expires_at": self._expires_at,
+            "scopes": self.granted,
             "account": self.account,
         }
         tmp = self.token_path + ".tmp"
@@ -91,6 +109,8 @@ class Authenticator:
         self._expires_at = time.time() + float(payload.get("expires_in", 3600))
         if payload.get("refresh_token"):
             self._refresh_token = payload["refresh_token"]
+        if payload.get("scope"):
+            self.granted = _scope_names(payload["scope"])
         self._store()
 
     # -- state ------------------------------------------------------------
@@ -98,11 +118,23 @@ class Authenticator:
     def signed_in(self):
         return bool(self._refresh_token or self._access_token)
 
+    @property
+    def can_write(self):
+        """True when this session may add files to OneDrive."""
+        return any(name.lower() in _WRITE_SCOPES for name in self.granted)
+
+    def _refresh_scopes(self):
+        names = list(self.granted or READ_ONLY_SCOPES)
+        if "offline_access" not in (n.lower() for n in names):
+            names.append("offline_access")
+        return " ".join(names)
+
     def sign_out(self):
         with self._lock:
             self._access_token = None
             self._refresh_token = None
             self._expires_at = 0
+            self.granted = []
             self.account = {}
         try:
             os.remove(self.token_path)
@@ -171,7 +203,9 @@ class Authenticator:
                     "client_id": self.client_id,
                     "grant_type": "refresh_token",
                     "refresh_token": self._refresh_token,
-                    "scope": " ".join(SCOPES),
+                    # Exactly what was granted: asking for more here is
+                    # refused, and that refusal would end the session.
+                    "scope": self._refresh_scopes(),
                 },
                 timeout=30,
             )
@@ -185,6 +219,20 @@ class Authenticator:
                 raise AuthError(_describe(payload, "Session expired."))
             self._absorb(payload)
             return self._access_token
+
+
+def _scope_names(scope_string):
+    """'https://graph.microsoft.com/Files.Read.All openid' -> names.
+
+    Personal and work accounts report granted scopes differently, some with
+    the resource URL in front and some without; keep only the name.
+    """
+    names = []
+    for scope in str(scope_string).split():
+        name = scope.rstrip("/").rsplit("/", 1)[-1]
+        if name and name not in names:
+            names.append(name)
+    return names
 
 
 def _json(resp):

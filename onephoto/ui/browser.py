@@ -6,30 +6,44 @@ Two view modes share one screen because they share one navigation stack:
 
 * **Folders** -- the classic layout.  Subfolders and files of the current
   folder as a list; tapping a folder opens it.
-* **Photos** -- every folder *and subfolder* below the current one is
-  flattened onto a single three-per-row grid of rounded square tiles.  The
-  tiles show folders only, never their contents.  Tapping one opens just
-  that folder's own pictures -- its subfolders are not shown again, they
-  already have tiles of their own.
+* **Photos** -- the same folder as a three-per-row grid of rounded
+  squares: its subfolders first, as tiles covered by a picture from inside
+  them and counting every picture inside them, subfolders included, then
+  its own pictures.  Tapping a subfolder opens it, exactly like
+  Folders does, so switching modes only changes how the folder looks.
+
+Every load is *stale-while-revalidate*: whatever this device saw last time
+is painted at once from the listing cache, and the fresh listing replaces
+it when it arrives.  Offline, the cached copy simply stays up.  Subfolder
+covers and counts work the same way: each subfolder's tree is listed in the
+background for its cover and picture count, and whatever this device has
+already listed is counted straight away.
+
+Albums (folders) can be hidden from the photo grid with a long press; the
+classic folder list still shows everything, the way a phone's file manager
+still shows folders its gallery hides.
 """
 
 import threading
+import time
 
 from kivy.clock import Clock
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.floatlayout import FloatLayout
 
+from .. import perf
 from .. import theme as T
-from ..config import VIEW_FOLDERS, VIEW_PHOTOS
-from ..device import human_size, plural
 from ..auth import AuthError
+from ..config import VIEW_FOLDERS, VIEW_PHOTOS
+from ..driveindex import EVERYTHING
+from ..device import human_size, plural
 from ..graph import GraphError, ROOT_ID
+from ..sorting import SORT_LABELS, SORT_ORDERS, normalise_order, sort_items
 from .base import BottomSheet, Page
-from .tiles import (FOLDER_CAPTION_HEIGHT, EntryList, FolderTile, PhotoTile,
-                    TileGrid)
-from .widgets import (Body, EmptyState, ProgressStrip, SegmentedControl,
-                      Toast, TopBar)
+from .tiles import FOLDER_CAPTION_HEIGHT, EntryList, PhotoTile, TileGrid
+from .widgets import (Body, EmptyState, IconButton, ProgressStrip,
+                      SegmentedControl, Toast, TopBar)
 
 GRID_THUMB = "c400x400_Crop"
 ROW_THUMB = "c128x128_Crop"
@@ -39,34 +53,54 @@ class BrowserScreen(Page):
     def __init__(self, app, **kwargs):
         super().__init__(name="browser", **kwargs)
         self.app = app
-        self.stack = []              # folder-mode breadcrumb of dicts
-        self.photo_folder = None     # folder opened from the photo grid
+        self.stack = []              # breadcrumb of dicts, shared by both modes
         self.mode = app.prefs.get("view_mode", VIEW_FOLDERS)
+        self.sort_order = normalise_order(app.prefs.get("sort_order"))
+        self.pictures_first = bool(app.prefs.get("pictures_first"))
         self.needs_refresh = True
         self._token = 0
         self._cancel = threading.Event()
-        self._images = []            # DriveItems backing the photo grid
-        self._folders = []           # DriveItems backing the folder grid
+        self._images = []            # DriveItems behind the viewer, in order
+        self._tiles = []             # per grid tile: ("folder", item),
+                                     # ("photo", position) or None
+        self._covers = {}            # folder id -> graph.Tally
+        self._counting = False       # subfolder counts still on their way
+        self._photo_cache = None     # see _photo_part
+        self._load_started = 0.0     # for the performance log
+        self._load_requests = 0
+        self._first_painted = False
         self._rows = []              # row dicts backing the folder-mode list
-        self._folder_rows = []
-        self._file_rows = []
+        self._row_items = []         # DriveItem per row
+        self._entries_src = None     # (folders, files) last rendered
+        self._showing_cached = False
+        self._scroll_memory = {}     # view key -> scroll_y to come back to
+        self._pending_scroll = None
 
         root = BoxLayout(orientation="vertical")
         self.bar = TopBar(on_back=self.go_back)
+        # The Backup screen; the button turns blue while a backup runs.
+        self.backup_button = self.bar.add_action(
+            "upload", lambda: app.open_backup_screen(), color=T.TEXT_DIM)
         self.bar.add_action("pin", self.pin_current)
         self.bar.add_action("dots", self.open_menu)
         root.add_widget(self.bar)
 
         tools = BoxLayout(size_hint_y=None, height=dp(48),
-                          padding=(T.PAGE_PAD, dp(5)), spacing=dp(10))
+                          padding=(T.PAGE_PAD, dp(5), dp(2), dp(5)),
+                          spacing=dp(6))
         self.segment = SegmentedControl(
             [(VIEW_FOLDERS, "Folders", "list"), (VIEW_PHOTOS, "Photos", "grid")],
             on_change=self.set_mode, size_hint_x=None, width=dp(184),
             height=dp(38))
         tools.add_widget(self.segment)
         self.count_label = Body(text="", halign="right", color=T.TEXT_DIM,
-                                font_size=T.FONT_SM)
+                                font_size=T.FONT_SM, shorten=True,
+                                shorten_from="left", max_lines=1)
         tools.add_widget(self.count_label)
+        self.sort_button = IconButton(icon="sort", color=T.TEXT_DIM,
+                                      size=(dp(40), dp(38)))
+        self.sort_button.bind(on_release=lambda *_a: self.open_sort_menu())
+        tools.add_widget(self.sort_button)
         root.add_widget(tools)
 
         self.progress = ProgressStrip()
@@ -78,11 +112,12 @@ class BrowserScreen(Page):
 
         self.entry_list = EntryList()
         self.entry_list.select_callback = self.on_entry
-        self.folder_grid = TileGrid(FolderTile,
-                                    extra_height=FOLDER_CAPTION_HEIGHT + dp(6))
-        self.folder_grid.select_callback = self.on_folder_tile
-        self.photo_grid = TileGrid(PhotoTile)
-        self.photo_grid.select_callback = self.on_photo
+        self.entry_list.long_press_callback = self.on_entry_long_press
+        # Photo mode: subfolder tiles, then the folder's own pictures.
+        self.grid = TileGrid(PhotoTile,
+                             caption_height=FOLDER_CAPTION_HEIGHT + dp(6))
+        self.grid.select_callback = self.on_tile
+        self.grid.long_press_callback = self.on_tile_long_press
         self.empty = EmptyState()
         self._current_view = None
 
@@ -95,11 +130,19 @@ class BrowserScreen(Page):
                                                   "name": "OneDrive",
                                                   "path": "/"}
 
+    def _view_key(self):
+        return (self.mode, self.current["id"])
+
+    def _remember_scroll(self):
+        view = self._current_view
+        if view is not None and hasattr(view, "scroll_y"):
+            self._scroll_memory[self._view_key()] = view.scroll_y
+
     def reset_to_start(self):
         start = self.app.prefs.start_folder
         self.stack = [{"id": start["id"], "name": start["name"],
                        "path": start["path"]}]
-        self.photo_folder = None
+        self._scroll_memory.clear()
         self.needs_refresh = True
 
     def on_pre_enter(self, *_args):
@@ -108,6 +151,12 @@ class BrowserScreen(Page):
         if self.mode != self.app.prefs.get("view_mode"):
             self.mode = self.app.prefs.get("view_mode")
             self.segment.value = self.mode
+        order = normalise_order(self.app.prefs.get("sort_order"))
+        first = bool(self.app.prefs.get("pictures_first"))
+        if order != self.sort_order or first != self.pictures_first:
+            self.sort_order = order
+            self.pictures_first = first
+            self._rerender()
         if self.needs_refresh:
             self.refresh()
 
@@ -115,11 +164,8 @@ class BrowserScreen(Page):
         return self.go_back()
 
     def go_back(self):
-        if self.photo_folder is not None:
-            self.photo_folder = None
-            self.refresh()
-            return True
         if len(self.stack) > 1:
+            self._scroll_memory.pop(self._view_key(), None)
             self.stack.pop()
             self.refresh()
             return True
@@ -128,43 +174,128 @@ class BrowserScreen(Page):
     def set_mode(self, mode):
         if mode == self.mode:
             return
+        self._remember_scroll()
         self.mode = mode
-        self.photo_folder = None
+        self.segment.value = mode      # in step when called from code too
         self.app.prefs.set("view_mode", mode)
-        self.refresh()
+        if self._entries_src is None or self.progress.active:
+            self.refresh()             # nothing finished loading to reuse
+            return
+        # Both views show the same listing: switching only redraws it.
+        # Photos view counts just the subfolders it has no count for yet.
+        self._pending_scroll = self._scroll_memory.get(self._view_key(), 1.0)
+        switched = time.time()
+        folders, files = self._entries_src
+        if mode == VIEW_PHOTOS:
+            missing = [f for f in folders
+                       if not (self._covers.get(f.id) and
+                               self._covers[f.id].done)]
+            self._counting = bool(missing)
+            if missing:
+                token, cancel = self._token, self._cancel
+                threading.Thread(target=self._count_missing,
+                                 args=(token, cancel, missing),
+                                 daemon=True).start()
+        self._show_listing(folders, files)
+        perf.log.event("view.switch", ms=(time.time() - switched) * 1000,
+                       mode=mode, items=len(folders) + len(files))
+
+    def _count_missing(self, token, cancel, folders):
+        self._post_cached_covers(token, folders)
+        self._scan_covers(token, cancel, folders)
 
     # -- loading -----------------------------------------------------------
-    def refresh(self, *_args):
+    def reload(self):
+        """Refresh, counting every subfolder afresh as well."""
+        self.app.graph.forget_freshness()
+        self.refresh()
+
+    def on_backup_status(self, status):
+        self.backup_button.color = T.ACCENT if status.running else \
+            T.TEXT_DIM
+
+    def on_index_changed(self, affected):
+        """The drive index changed: redraw if it touched this folder.
+
+        Folder counts include everything below, so a change anywhere under
+        the folder on screen counts.  Runs on the main thread.
+        """
+        index = self.app.graph.index
+        if index is None:
+            return
+        current = self.current["id"]
+        if EVERYTHING not in affected and not any(
+                index.contains(current, folder) for folder in affected):
+            return
+        if self.app.manager.current != "browser":
+            self.needs_refresh = True
+            return
+        self._remember_scroll()
+        # Same folder: keep whatever thumbnails are downloading.
+        self.refresh(keep_downloads=True)
+
+    def refresh(self, *_args, keep_downloads=False):
         self.needs_refresh = False
         self._token += 1
         token = self._token
         self._cancel.set()
         self._cancel = threading.Event()
-        self.app.images.invalidate_pending()
+        if not keep_downloads:
+            self.app.images.invalidate_pending()
+        # Forget what the previous folder was built from (the widgets keep
+        # showing it until the new data lands, so nothing flashes blank).
         self._images = []
-        self._folders = []
+        self._entries_src = None
+        self._showing_cached = False
+        # Photos view holds off putting empty folders last until the counts
+        # are in, so the grid reorders once instead of at every batch.
+        self._counting = self.mode == VIEW_PHOTOS
+        self._pending_scroll = self._scroll_memory.get(self._view_key(), 1.0)
+        self._load_started = time.time()
+        self._load_requests = perf.log.requests
         self.progress.active = True
         self._sync_bar()
-        threading.Thread(target=self._load, args=(token, self._cancel),
+        threading.Thread(target=self._load,
+                         args=(token, self._cancel, self.mode),
                          daemon=True).start()
 
-    def _load(self, token, cancel):
+    def _load(self, token, cancel, mode):
         graph = self.app.graph
+        photos = mode == VIEW_PHOTOS
         try:
-            if self.mode == VIEW_PHOTOS and self.photo_folder is None:
-                graph.walk_folders(
-                    self.current["id"], cancel=cancel,
-                    on_progress=lambda new, upd, done, root: self._post(
-                        token, self._walk_progress, new, upd, done, root))
+            folder_id = self.current["id"]
+            index = graph.index
+            if index is not None:
+                index.wait_loaded(1.5)
+            if index is not None and index.ready:
+                # The listing is in memory and current: one paint, one count.
+                folders, files = graph.list_folder(folder_id, cancel=cancel)
+                self._post(token, self._fresh, self._show_listing, folders,
+                           files)
+                if photos:
+                    self._scan_covers(token, cancel, folders)
                 return
-            if self.mode == VIEW_PHOTOS:
-                images = graph.list_images(self.photo_folder["id"],
-                                           cancel=cancel)
-                self._post(token, self._show_photos, images)
-                return
-            folders, files = graph.list_folder(self.current["id"],
-                                               cancel=cancel)
-            self._post(token, self._show_entries, folders, files)
+            cached = graph.cached_folder(folder_id)
+            known = set()
+            if cached is not None:
+                self._post(token, self._from_cache, self._show_listing,
+                           *cached)
+                if photos:
+                    # Counting from saved listings can mean reading many
+                    # files: do it alongside the network request, not
+                    # before it.
+                    known = {f.id for f in cached[0]}
+                    threading.Thread(target=self._post_cached_covers,
+                                     args=(token, cached[0]),
+                                     daemon=True).start()
+            folders, files = graph.list_folder(folder_id, cancel=cancel)
+            self._post(token, self._fresh, self._show_listing, folders, files)
+            if photos:
+                # Only subfolders the saved listing did not have yet.
+                new = [f for f in folders if f.id not in known]
+                if new:
+                    self._post_cached_covers(token, new)
+                self._scan_covers(token, cancel, folders)
         except AuthError as exc:
             self._post(token, self.app.require_sign_in, str(exc))
         except GraphError as exc:
@@ -179,99 +310,277 @@ class BrowserScreen(Page):
                 func(*args)
         Clock.schedule_once(run, 0)
 
-    # -- photo mode: flattened folder grid ---------------------------------
-    def _walk_progress(self, new_items, updated, done, root_scan):
-        if new_items:
-            self._folders.extend(new_items)
-        if new_items or updated or done:
-            self._render_folder_grid(root_scan)
-        if done:
-            self.progress.active = False
-            if not self._folders and not root_scan.get("photo_count"):
-                self._show_empty(
-                    "folder", "No folders in here",
-                    "Photos view lists the folders below \"%s\". Switch to "
-                    "Folders to browse this one directly."
-                    % self.current["name"])
+    def _from_cache(self, render, *args):
+        self._showing_cached = True
+        render(*args)
+        self._log_load("folder.cached", args)
 
-    def _render_folder_grid(self, root_scan):
-        data = []
-        if root_scan.get("photo_count"):
-            # Pictures sitting loose in the browsed folder have no tile of
-            # their own, so give them one and mark it as the current folder.
-            cover = root_scan.get("cover_id")
+    def _fresh(self, render, *args):
+        self._showing_cached = False
+        self.progress.active = False
+        render(*args)
+        self._log_load("folder.loaded", args)
+
+    def _log_load(self, name, listing):
+        """A folder painted: how long since the load began, and its cost."""
+        if not perf.log.enabled:
+            return
+        folders, files = listing
+        index = self.app.graph.index
+        perf.log.event(
+            name, ms=(time.time() - self._load_started) * 1000,
+            mode=self.mode, folders=len(folders), files=len(files),
+            depth=len(self.stack),
+            source="index" if index is not None and index.ready
+            else "network",
+            requests=perf.log.requests - self._load_requests)
+
+    def _apply_scroll(self, view):
+        """Restore (or reset) the scroll position once per load."""
+        target = self._pending_scroll
+        if target is None:
+            return
+        self._pending_scroll = None
+        view.scroll_y = target
+        Clock.schedule_once(lambda _dt: setattr(view, "scroll_y", target), 0)
+
+    @staticmethod
+    def _assign(view, data):
+        """Set RecycleView data, skipping the redraw if nothing changed."""
+        if view.data != data:
+            view.data = data
+
+    def _rerender(self):
+        """Paint the data already loaded again, e.g. after a sort change."""
+        if self._entries_src is not None:
+            self._show_listing(*self._entries_src)
+
+    def _show_listing(self, folders, files):
+        if self.mode == VIEW_PHOTOS:
+            self._entries_src = (folders, files)
+            self._render_grid()
+        else:
+            self._show_entries(folders, files)
+
+    # -- photo mode: one grid, subfolders then pictures --------------------
+    def _post_cached_covers(self, token, folders):
+        """Counts and covers this device already knows.
+
+        Saved final counts first; only folders without one are counted
+        from saved listings, which means reading every listing below them.
+        """
+        graph = self.app.graph
+        tallies = graph.saved_tallies(folders)
+        rest = [f for f in folders if f.id not in tallies]
+        if rest:
+            tallies.update(graph.tally_folders(rest, cached_only=True))
+        if tallies:
+            self._post(token, self._got_covers, tallies)
+
+    def _scan_covers(self, token, cancel, folders):
+        """Count every picture under each subfolder, and find its cover.
+
+        Runs on the loader thread.  Counts reach the grid after each level
+        of the trees, at most four times a second, so they climb on screen
+        without the grid being redrawn for every folder listed.
+        """
+        last = [0.0]
+
+        def progress(tallies):
+            if time.time() - last[0] > 0.25:
+                last[0] = time.time()
+                self._post(token, self._got_covers, tallies)
+
+        tallies = self.app.graph.tally_folders(folders, cancel=cancel,
+                                               on_progress=progress)
+        if not cancel.is_set():
+            self._post(token, self._got_covers, tallies, True)
+
+    def _got_covers(self, tallies, final=False):
+        for folder_id, tally in tallies.items():
+            known = self._covers.get(folder_id)
+            # A count remembered from last time stays up until the fresh
+            # one is finished or has passed it, so it never drops and
+            # climbs, and a finished count is never swapped for a partial.
+            if known is None or tally.done or tally.total > known.total or \
+                    (not known.done and tally.total == known.total):
+                self._covers[folder_id] = tally
+        if final:
+            self._counting = False
+            perf.log.event("folder.counted",
+                           ms=(time.time() - self._load_started) * 1000,
+                           folders=len(tallies),
+                           requests=perf.log.requests - self._load_requests)
+        if self.mode == VIEW_PHOTOS and self._entries_src is not None:
+            self._render_grid()
+
+    def _render_grid(self):
+        folders, files = self._entries_src
+        prefs = self.app.prefs
+        visible = [f for f in folders if not prefs.is_hidden(f.id)]
+        hidden_here = len(folders) - len(visible)
+        visible = sort_items(visible, self.sort_order)
+        if self.pictures_first and self._order_settled(visible):
+            # Stable, so the sort order still holds within each group.
+            visible.sort(key=lambda f: not self._has_pictures(f.id))
+        data, tiles = [], []
+        for folder in visible:
+            tally = self._covers.get(folder.id)
+            cover = tally.cover_id if tally else None
             data.append({
-                "item_id": self.current["id"],
-                "title": "This folder",
-                "subtitle": plural(root_scan["photo_count"], "photo"),
-                "thumb_key": _thumb_key(cover, GRID_THUMB),
-                "thumb_url": _thumb_url(self.app, cover, GRID_THUMB),
-                "is_current": True,
-                "index": 0,
-            })
-        for folder in self._folders:
-            data.append({
+                "viewclass": "FolderTile",
+                "captioned": True,
                 "item_id": folder.id,
                 "title": folder.name,
-                "subtitle": _folder_subtitle(folder),
-                "thumb_key": _thumb_key(folder.cover_id, GRID_THUMB),
-                "thumb_url": _thumb_url(self.app, folder.cover_id, GRID_THUMB),
+                "subtitle": _folder_subtitle(tally),
+                "thumb_key": _thumb_key(cover, GRID_THUMB),
+                "thumb_url": _thumb_url(self.app, cover, GRID_THUMB),
                 "is_current": False,
-                "index": len(data),
             })
+            tiles.append(("folder", folder))
+        if visible and any(f.is_image for f in files):
+            # Finish the last row of folders so pictures start a fresh row.
+            while len(data) % T.GRID_COLUMNS:
+                data.append({"viewclass": "GridSpacer", "captioned": True})
+                tiles.append(None)
         for index, entry in enumerate(data):
             entry["index"] = index
-        self.folder_grid.data = data
-        self._set_view(self.folder_grid)
-        self.count_label.text = plural(len(self._folders), "folder")
+        images, photo_data, photo_tiles = self._photo_part(files, len(data))
+        self._images = images
+        data.extend(photo_data)
+        tiles.extend(photo_tiles)
+        self._tiles = tiles
+
+        parts = []
+        if visible:
+            parts.append(plural(len(visible), "folder"))
+        if images:
+            parts.append(plural(len(images), "photo"))
+        if hidden_here:
+            parts.append("%d hidden" % hidden_here)
+        self.count_label.text = "  ".join(parts)
         self._sync_bar()
 
-    def on_folder_tile(self, index):
-        data = self.folder_grid.data
-        if index >= len(data):
+        if not data:
+            if hidden_here:
+                self._show_empty("eyeoff", "Every album here is hidden",
+                                 "Show them again from Settings > Hidden "
+                                 "albums.")
+            elif files:
+                self._show_empty("image", "No pictures here",
+                                 "Switch to Folders to see the other files "
+                                 "in \"%s\"." % self.current["name"])
+            else:
+                self._show_empty("folder", "This folder is empty", "")
             return
-        entry = data[index]
-        if entry.get("is_current"):
-            self.photo_folder = {"id": self.current["id"],
-                                 "name": self.current["name"],
-                                 "path": self.current["path"]}
-        else:
-            offset = index - (1 if data and data[0].get("is_current") else 0)
-            if offset < 0 or offset >= len(self._folders):
-                return
-            folder = self._folders[offset]
-            self.photo_folder = {"id": folder.id, "name": folder.name,
-                                 "path": folder.rel_path or folder.name}
-        self.refresh()
+        self.grid.assign(data)
+        self._set_view(self.grid)
+        self._apply_scroll(self.grid)
 
-    # -- photo mode: one folder's pictures ---------------------------------
-    def _show_photos(self, images):
-        self.progress.active = False
-        self._images = images
-        self.photo_grid.data = [{
+    def _has_pictures(self, folder_id):
+        """True unless the folder is known to hold no pictures at all."""
+        tally = self._covers.get(folder_id)
+        return tally is None or tally.total > 0 or not tally.done
+
+    def _order_settled(self, folders):
+        """Whether empty folders can be put last yet.
+
+        Only once every folder is known to have pictures or not, or the
+        counting is over (a folder that could not be read then stays with
+        the ones that have pictures).  Until then the plain sort order
+        holds, so the grid reorders once rather than at every batch.
+        """
+        if not self._counting:
+            return True
+        for folder in folders:
+            tally = self._covers.get(folder.id)
+            if tally is None or not (tally.done or tally.total):
+                return False
+        return True
+
+    def _photo_part(self, files, offset):
+        """(pictures in order, their tiles' data, their tile owners).
+
+        Counts arrive several times a second while a folder is counted, and
+        only the folder tiles change: the pictures are sorted and their
+        tiles built once per listing, sort order and position, and the same
+        objects are handed back after that, which also lets the grid see at
+        a glance that they did not change.
+        """
+        key = (self.sort_order, offset)
+        cached = self._photo_cache
+        if cached is not None and cached[0] is files and cached[1] == key:
+            return cached[2:]
+        images = sort_items([f for f in files if f.is_image],
+                            self.sort_order)
+        data = [{
+            "viewclass": "PhotoTile",
             "item_id": item.id,
             "title": item.name,
             "thumb_key": _thumb_key(item.id, GRID_THUMB),
             "thumb_url": _thumb_url(self.app, item.id, GRID_THUMB),
-            "index": index,
-        } for index, item in enumerate(images)]
-        self.count_label.text = plural(len(images), "photo")
-        self._sync_bar()
-        if not images:
-            self._show_empty("image", "No pictures here",
-                             "This folder has no photos of its own.")
-        else:
-            self._set_view(self.photo_grid)
+            # The list's small thumbnail stands in until this one loads.
+            "fallback_key": _thumb_key(item.id, ROW_THUMB),
+            "index": offset + position,
+        } for position, item in enumerate(images)]
+        tiles = [("photo", position) for position in range(len(images))]
+        self._photo_cache = (files, key, images, data, tiles)
+        return images, data, tiles
 
-    def on_photo(self, index):
-        if 0 <= index < len(self._images):
-            self.app.open_viewer(self._images, index)
+    def _tile(self, index):
+        if 0 <= index < len(self._tiles):
+            return self._tiles[index]
+        return None
+
+    def on_tile(self, index):
+        tile = self._tile(index)
+        if tile is None:
+            return
+        kind, target = tile
+        self._remember_scroll()
+        if kind == "folder":
+            self.open_folder(target)
+        else:
+            self.app.open_viewer(self._images, target)
+
+    def on_tile_long_press(self, index):
+        tile = self._tile(index)
+        if tile is None:
+            return
+        kind, target = tile
+        if kind == "photo":
+            self.app.actions.photo_menu(self._images[target])
+            return
+        album = {"id": target.id, "name": target.name, "path": target.path}
+        tally = self._covers.get(target.id)
+        # Downloading takes the folder's own pictures, not its subfolders'.
+        count = tally.direct if tally and tally.done else None
+        entries = [("folder", "Open", lambda: self.open_folder(target))]
+        if count is None or count:
+            entries.append(("download",
+                            "Download %s" % plural(count, "photo")
+                            if count else "Download its photos",
+                            lambda: self.download_album(album)))
+        entries.append(("eyeoff", "Hide album",
+                        lambda: self.hide_album(album)))
+        entries.append(("pin", "Open on startup",
+                        lambda: self._pin(album)))
+        BottomSheet(target.path or target.name, entries).open()
+
+    def open_folder(self, item):
+        """Go into a subfolder; both view modes share this."""
+        self._remember_scroll()
+        self.stack.append({"id": item.id, "name": item.name,
+                           "path": item.path})
+        self.refresh()
 
     # -- folder mode -------------------------------------------------------
     def _show_entries(self, folders, files):
-        self.progress.active = False
+        self._entries_src = (folders, files)
+        folders = sort_items(folders, self.sort_order)
+        files = sort_items(files, self.sort_order)
         self._images = [f for f in files if f.is_image]
-        rows = []
+        rows, owners = [], []
         for folder in folders:
             rows.append({
                 "item_id": folder.id,
@@ -282,22 +591,29 @@ class BrowserScreen(Page):
                 "thumb_url": "",
                 "index": len(rows),
             })
+            owners.append(folder)
+        cache = self.app.images
         for item in files:
             is_image = item.is_image
+            size = ROW_THUMB
+            if is_image and cache.has(_thumb_key(item.id, GRID_THUMB)):
+                # The grid's thumbnail is already here: use it rather than
+                # download a smaller one.
+                size = GRID_THUMB
             rows.append({
                 "item_id": item.id,
                 "title": item.name,
                 "subtitle": human_size(item.size),
                 "kind": "image" if is_image else "file",
-                "thumb_key": _thumb_key(item.id, ROW_THUMB) if is_image else "",
-                "thumb_url": (_thumb_url(self.app, item.id, ROW_THUMB)
+                "thumb_key": _thumb_key(item.id, size) if is_image else "",
+                "thumb_url": (_thumb_url(self.app, item.id, size)
                               if is_image else ""),
                 "index": len(rows),
             })
-        self.entry_list.data = rows
+            owners.append(item)
+        self._assign(self.entry_list, rows)
         self._rows = rows
-        self._folder_rows = folders
-        self._file_rows = files
+        self._row_items = owners
         parts = []
         if folders:
             parts.append(plural(len(folders), "folder"))
@@ -309,28 +625,106 @@ class BrowserScreen(Page):
             self._show_empty("folder", "This folder is empty", "")
         else:
             self._set_view(self.entry_list)
+            self._apply_scroll(self.entry_list)
 
     def on_entry(self, index):
-        rows = getattr(self, "_rows", [])
-        if index >= len(rows):
+        if not 0 <= index < len(self._rows):
             return
-        row = rows[index]
+        row, item = self._rows[index], self._row_items[index]
         if row["kind"] == "folder":
-            folder = self._folder_rows[index]
-            self.stack.append({"id": folder.id, "name": folder.name,
-                               "path": folder.path})
-            self.refresh()
+            self.open_folder(item)
         elif row["kind"] == "image":
-            item_id = row["item_id"]
-            for position, item in enumerate(self._images):
-                if item.id == item_id:
+            for position, picture in enumerate(self._images):
+                if picture.id == item.id:
+                    self._remember_scroll()
                     self.app.open_viewer(self._images, position)
                     break
         else:
             Toast.show("%s is not a picture" % row["title"])
 
+    def on_entry_long_press(self, index):
+        if not 0 <= index < len(self._rows):
+            return
+        row, item = self._rows[index], self._row_items[index]
+        if row["kind"] == "image":
+            self.app.actions.photo_menu(item)
+            return
+        if row["kind"] != "folder":
+            return
+        album = {"id": item.id, "name": item.name, "path": item.path}
+        hidden = self.app.prefs.is_hidden(item.id)
+        BottomSheet(item.path, [
+            ("download", "Download its photos",
+             lambda: self.download_album(album)),
+            ("eye" if hidden else "eyeoff",
+             "Show in Photos view" if hidden else "Hide from Photos view",
+             (lambda: self.unhide_album(album)) if hidden else
+             (lambda: self.hide_album(album))),
+            ("pin", "Open on startup", lambda: self._pin(album)),
+        ]).open()
+
+    # -- albums ------------------------------------------------------------
+    def hide_album(self, album):
+        self.app.prefs.hide_album(album["id"], album["name"],
+                                  album.get("path", ""))
+        Toast.show("\"%s\" is hidden. Settings > Hidden albums brings it "
+                   "back." % album["name"], duration=3.2)
+        self._rerender()
+
+    def unhide_album(self, album):
+        self.app.prefs.unhide_album(album["id"])
+        Toast.show("\"%s\" is back in Photos view" % album["name"])
+        self._rerender()
+
+    def download_album(self, album):
+        """Save every picture of an album into Pictures/OnePhoto/<album>."""
+        cached = self.app.graph.cached_images(album["id"])
+        if cached:
+            self.app.actions.save(cached, album["name"])
+            return
+        Toast.show("Listing \"%s\"..." % album["name"], duration=30)
+
+        def work():
+            try:
+                images = self.app.graph.list_images(album["id"])
+            except Exception as exc:                    # noqa: BLE001
+                Clock.schedule_once(lambda _dt, e=exc: Toast.show(
+                    "Could not list \"%s\": %s" % (album["name"], e)))
+                return
+            if not images:
+                Clock.schedule_once(lambda _dt: Toast.show(
+                    "\"%s\" has no pictures of its own" % album["name"]))
+                return
+            Clock.schedule_once(
+                lambda _dt: self.app.actions.save(images, album["name"]))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # -- sorting -----------------------------------------------------------
+    def open_sort_menu(self):
+        entries = []
+        for value, label in SORT_ORDERS:
+            entries.append(("check" if value == self.sort_order else "none",
+                            label, lambda v=value: self.set_sort(v)))
+        BottomSheet("Sort by", entries).open()
+
+    def set_sort(self, order):
+        order = normalise_order(order)
+        if order == self.sort_order:
+            return
+        self.sort_order = order
+        self.app.prefs.set("sort_order", order)
+        self._pending_scroll = 1.0
+        self._rerender()
+        Toast.show("Sorted by %s" % SORT_LABELS[order].lower(), duration=1.4)
+
     # -- chrome ------------------------------------------------------------
     def _set_view(self, widget):
+        if not self._first_painted:
+            self._first_painted = True
+            perf.log.event("startup.first_folder",
+                           ms=(time.time() - perf.STARTED) * 1000,
+                           mode=self.mode)
         if self._current_view is widget:
             return
         self.content.clear_widgets()
@@ -345,32 +739,34 @@ class BrowserScreen(Page):
 
     def _show_error(self, message):
         self.progress.active = False
+        if self._counting:
+            self._counting = False         # no counts are coming now
+            if self.mode == VIEW_PHOTOS and self._entries_src is not None:
+                self._render_grid()
+        if self._showing_cached:
+            # Keep the saved copy on screen; it is better than an error.
+            Toast.show("Showing the copy saved on this phone. %s" % message,
+                       duration=3.2)
+            return
         self._show_empty("cloud", "Could not load this folder", message)
         self.count_label.text = ""
 
     def _sync_bar(self):
-        if self.mode == VIEW_PHOTOS and self.photo_folder is not None:
-            self.bar.title = self.photo_folder["name"]
-            self.bar.subtitle = self.photo_folder["path"]
-        elif self.mode == VIEW_PHOTOS:
-            self.bar.title = self.current["name"]
-            self.bar.subtitle = "All folders below %s" % self.current["path"]
-        else:
-            self.bar.title = self.current["name"]
-            self.bar.subtitle = self.current["path"]
-        self.bar.show_back(self.photo_folder is not None or len(self.stack) > 1)
+        self.bar.title = self.current["name"]
+        self.bar.subtitle = self.current["path"]
+        self.bar.show_back(len(self.stack) > 1)
 
     # -- actions -----------------------------------------------------------
     def _pin_target(self):
-        if self.mode == VIEW_PHOTOS and self.photo_folder is not None:
-            return self.photo_folder
         return self.current
 
-    def pin_current(self):
-        target = self._pin_target()
+    def _pin(self, target):
         self.app.prefs.set_start_folder(target["id"], target["name"],
                                          target.get("path", "/"))
         Toast.show("\"%s\" opens on startup" % target["name"])
+
+    def pin_current(self):
+        self._pin(self._pin_target())
 
     def go_home(self):
         self.reset_to_start()
@@ -378,24 +774,36 @@ class BrowserScreen(Page):
 
     def open_menu(self):
         target = self._pin_target()
-        BottomSheet(target.get("path", "/"), [
+        entries = [
             ("pin", "Set \"%s\" as startup folder" % target["name"],
              self.pin_current),
             ("home", "Go to startup folder", self.go_home),
-            ("refresh", "Reload", self.refresh),
-            ("settings", "Settings", self.app.open_settings),
-        ]).open()
+        ]
+        if self.mode == VIEW_PHOTOS and self._images:
+            name = target["name"]
+            entries.append(("download", "Download all %s" %
+                            plural(len(self._images), "photo"),
+                            lambda: self.app.actions.save(
+                                list(self._images), name)))
+        entries += [
+            ("sort", "Sort: %s" % SORT_LABELS[self.sort_order],
+             self.open_sort_menu),
+            ("refresh", "Reload", self.reload),
+            ("settings", "Settings", self.app.open_settings_screen),
+        ]
+        BottomSheet(target.get("path", "/"), entries).open()
 
 
-def _folder_subtitle(folder):
-    if not folder.scanned:
+def _folder_subtitle(tally):
+    """A subfolder tile's caption: every picture in it and its subfolders.
+
+    "40+ photos" while part of the tree is still being counted.
+    """
+    if tally is None:
         return "..."
-    bits = []
-    if folder.photo_count:
-        bits.append(plural(folder.photo_count, "photo"))
-    if not bits:
-        bits.append("no photos")
-    return "  ".join(bits)
+    if not tally.done:
+        return "%d+ photos" % tally.total if tally.total else "..."
+    return plural(tally.total, "photo") if tally.total else "no photos"
 
 
 def _thumb_key(item_id, size):

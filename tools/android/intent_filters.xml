@@ -1,0 +1,19 @@
+<!--
+  Makes OnePhoto a target in Android's share sheet, so pictures and videos
+  can be sent to it from Samsung Gallery (or any app) and backed up to
+  OneDrive.  buildozer pastes this inside the main <activity>; see
+  android.manifest.intent_filters in buildozer.spec.  The label is what the
+  share sheet shows under the app icon.
+-->
+<intent-filter android:label="Back up to OneDrive">
+    <action android:name="android.intent.action.SEND" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="image/*" />
+    <data android:mimeType="video/*" />
+</intent-filter>
+<intent-filter android:label="Back up to OneDrive">
+    <action android:name="android.intent.action.SEND_MULTIPLE" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="image/*" />
+    <data android:mimeType="video/*" />
+</intent-filter>

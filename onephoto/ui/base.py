@@ -10,6 +10,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.modalview import ModalView
 from kivy.uix.screenmanager import Screen
+from kivy.uix.scrollview import ScrollView
 
 from .. import theme as T
 from .widgets import Body, Icon
@@ -56,7 +57,13 @@ class SheetItem(ButtonBehavior, BoxLayout):
 
 
 class BottomSheet(ModalView):
-    """Slide-up menu; each entry is (icon, label, callback, danger)."""
+    """Slide-up menu; each entry is (icon, label, callback, danger).
+
+    A sheet taller than most of the window scrolls instead of running off
+    the top, which matters for open-ended lists such as hidden albums.
+    """
+
+    MAX_FRACTION = 0.72
 
     def __init__(self, title, items, **kwargs):
         kwargs.setdefault("size_hint", (1, None))
@@ -70,13 +77,24 @@ class BottomSheet(ModalView):
                       size_hint_y=None, height=dp(34),
                       padding=(dp(18), 0))
         body.add_widget(header)
+        rows = BoxLayout(orientation="vertical", size_hint_y=None,
+                         height=dp(54) * len(items))
         for entry in items:
             icon, label, callback = entry[0], entry[1], entry[2]
             danger = entry[3] if len(entry) > 3 else False
             row = SheetItem(icon, label, danger=danger)
             row.bind(on_release=lambda _w, cb=callback: self._pick(cb))
-            body.add_widget(row)
-        self.height = dp(44) + dp(54) * len(items) + dp(18)
+            rows.add_widget(row)
+        full = dp(44) + rows.height + dp(18)
+        limit = Window.height * self.MAX_FRACTION
+        if full > limit:
+            scroller = ScrollView(do_scroll_x=False)
+            scroller.add_widget(rows)
+            body.add_widget(scroller)
+            self.height = limit
+        else:
+            body.add_widget(rows)
+            self.height = full
         self.add_widget(body)
         self.bind(pos=self._redraw, size=self._redraw)
         self._redraw()
