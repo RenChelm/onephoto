@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 renchelm
-"""What can be done with a picture: share, open elsewhere, save, wallpaper.
+"""What can be done with a file: share, open elsewhere, edit, play, save,
+wallpaper.  (Changing it in OneDrive is manage.py's.)
 
 Shared by the viewer's action bar and the long-press menus.  Each action
 needs the real file, not a thumbnail, so it first fetches the original into
@@ -12,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from kivy.clock import Clock
 
-from .. import droid
+from .. import droid, media
 from ..auth import AuthError
 from ..device import plural
 from ..graph import Cancelled
@@ -34,16 +35,26 @@ class ItemActions:
         self._saving = False
 
     # -- menus ------------------------------------------------------------
-    def photo_menu(self, item):
-        """Long-press menu for a single picture."""
-        BottomSheet(item.name, [
+    def item_menu(self, item, more=()):
+        """Long-press menu for a file; ``more`` is the screen's own."""
+        entries = []
+        if item.is_video:
+            entries.append(("play", "Play", lambda: self.play(item)))
+        entries += [
             ("share", "Share", lambda: self.share(item)),
             ("open", "Open in another app", lambda: self.open_with(item)),
-            ("edit", "Edit in another app", lambda: self.edit(item)),
-            ("download", "Download to this phone", lambda: self.save([item])),
-            ("wallpaper", "Set as wallpaper",
-             lambda: self.wallpaper_menu(item)),
-        ]).open()
+        ]
+        if item.is_media:
+            entries.append(("edit", "Edit in another app",
+                            lambda: self.edit(item)))
+        entries.append(("download", "Download to this phone",
+                        lambda: self.save([item])))
+        if item.is_image:
+            entries.append(("wallpaper", "Set as wallpaper",
+                            lambda: self.wallpaper_menu(item)))
+        sheet = BottomSheet(item.name, entries + list(more))
+        sheet.open()
+        return sheet
 
     def wallpaper_menu(self, item):
         if not droid.IS_ANDROID:
@@ -104,7 +115,8 @@ class ItemActions:
 
     def open_with(self, item):
         def go(path):
-            if not droid.open_file(path, item.content_type):
+            mime = media.real_type(path, item.name, item.content_type)
+            if not droid.open_file(path, mime):
                 Toast.show("No app here can open %s" % item.name)
             else:
                 Toast.show("Opening...", duration=1.0)
@@ -112,13 +124,60 @@ class ItemActions:
         self._with_file(item, go, verb="Preparing")
 
     def edit(self, item):
+        """Offer only the apps that can edit this very file."""
         def go(path):
-            if not droid.open_file(path, item.content_type, edit=True):
-                Toast.show("No editing app here can open %s" % item.name)
-            else:
-                Toast.show("Opening editor...", duration=1.0)
+            mime = media.real_type(path, item.name, item.content_type)
+            if not droid.IS_ANDROID:
+                if not droid.edit_file(path, mime, ""):
+                    Toast.show("No app here can edit %s" % item.name)
+                return
+            apps = droid.editors(path, mime,
+                                 exact=mime in media.RARELY_EDITABLE)
+            if not apps:
+                kind = mime.split("/")[-1].replace("x-", "").upper()
+                Toast.show("No app on this phone supports editing %s files"
+                           % kind, duration=3.2)
+                return
+            Toast.show("Choose an editor", duration=1.0)
+            BottomSheet("Edit with", [
+                ("edit", label,
+                 lambda c=component: self._edit_in(item, path, mime, c))
+                for component, label in apps]).open()
 
         self._with_file(item, go, verb="Preparing")
+
+    def _edit_in(self, item, path, mime, component):
+        if not droid.edit_file(path, mime, component):
+            Toast.show("That app could not open %s" % item.name)
+
+    # -- playing -----------------------------------------------------------
+    def play(self, item):
+        """Play a video in the app: from the phone if it is here, else
+        streamed."""
+        local = self.app.originals.cached(item)
+        if local:
+            self._player(item, local)
+            return
+        Toast.show("Opening the video...", duration=30)
+
+        def work():
+            try:
+                url = self.app.graph.stream_url(item.id)
+            except AuthError as exc:
+                _main(self.app.require_sign_in, str(exc))
+                return
+            except Exception as exc:                     # noqa: BLE001
+                _main(Toast.show, "Could not play %s: %s" % (item.name, exc))
+                return
+            _main(self._player, item, url)
+
+        self.pool.submit(work)
+
+    def _player(self, item, source):
+        if droid.play_video(source, item.name):
+            Toast.show("Playing", duration=0.6)
+        else:
+            Toast.show("Could not open the video player")
 
     def set_as(self, item):
         rendition = wallpaper_rendition(item)
@@ -153,7 +212,8 @@ class ItemActions:
 
     # -- downloads --------------------------------------------------------
     def save(self, items, album_name=None):
-        """Save pictures into the phone's Pictures/OnePhoto[/album]."""
+        """Save files onto the phone: Pictures/OnePhoto[/album], or Movies
+        for videos."""
         items = [item for item in items if item is not None]
         if not items:
             return
@@ -176,8 +236,10 @@ class ItemActions:
             album = "%s/%s" % (DOWNLOAD_ALBUM, safe_filename(album_name))
         self._saving = True
         total = len(items)
+        noun = ("picture" if all(item.is_image for item in items) else
+                "video" if all(item.is_video for item in items) else "file")
         if total > 1:
-            Toast.show("Downloading %s..." % plural(total, "picture"),
+            Toast.show("Downloading %s..." % plural(total, noun),
                        duration=30)
         else:
             Toast.show("Downloading %s..." % items[0].name, duration=30)
@@ -198,14 +260,14 @@ class ItemActions:
                     break
                 except Exception:                        # noqa: BLE001
                     failed += 1
-            _main(self._saved, saved, failed, where)
+            _main(self._saved, saved, failed, where, noun)
 
         self.pool.submit(work)
 
-    def _saved(self, saved, failed, where):
+    def _saved(self, saved, failed, where, noun):
         self._saving = False
         if saved and not failed:
-            Toast.show("Saved %s to %s" % (plural(saved, "picture"), where),
+            Toast.show("Saved %s to %s" % (plural(saved, noun), where),
                        duration=3.2)
         elif saved:
             Toast.show("Saved %d, %d could not be downloaded"

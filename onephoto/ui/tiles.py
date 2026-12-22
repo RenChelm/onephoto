@@ -32,7 +32,8 @@ from kivy.factory import Factory
 
 from .. import theme as T
 from ..cache import load_texture
-from .widgets import Body, Icon, RoundedImage
+from .scrolling import SafeEffect
+from .widgets import Badge, Body, Icon, RoundedImage
 
 FOLDER_CAPTION_HEIGHT = dp(40)
 LONG_PRESS_SECONDS = 0.45
@@ -113,6 +114,11 @@ class _Thumbed:
 
     fallback_key = StringProperty("")
 
+    def reload_thumb(self):
+        """The picture's file went away: fetch it again."""
+        self._loaded_key = None
+        self._sync_image()
+
     def _init_thumb(self, image, placeholder):
         self._image = image
         self._placeholder = placeholder
@@ -169,6 +175,22 @@ class _Thumbed:
         self._placeholder.opacity = 0
 
 
+def _mark(parent, badge, shown, **look):
+    """Show or hide a badge, made the first time it is needed."""
+    if shown and badge is None:
+        badge = Badge(**look)
+        parent.add_widget(badge)
+    if badge is not None:
+        badge.opacity = 1 if shown else 0
+    return badge
+
+
+def _tick(parent, badge, shown):
+    return _mark(parent, badge, shown, icon="check", backing=T.ACCENT,
+                 icon_scale=0.6, size=(dp(26), dp(26)),
+                 pos_hint={"right": 0.95, "top": 0.95})
+
+
 class FolderTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
                  BoxLayout, _Thumbed):
     """Rounded square cover with the folder name underneath.
@@ -183,6 +205,7 @@ class FolderTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
     thumb_key = StringProperty("")
     thumb_url = StringProperty("")
     is_current = BooleanProperty(False)
+    selected = BooleanProperty(False)
     index = NumericProperty(0)
 
     def __init__(self, **kwargs):
@@ -215,10 +238,15 @@ class FolderTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
         self.add_widget(caption)
 
         self._init_thumb(image, placeholder)
+        self._ticked = None
         self.bind(width=self._square, title=self._sync_text,
                   subtitle=self._sync_text, is_current=self._sync_text,
-                  state=self._sync_press)
+                  state=self._sync_press, selected=self._sync_selected)
         self._square()
+
+    def _sync_selected(self, *_args):
+        self._ticked = _tick(self._frame, self._ticked, self.selected)
+        self._sync_press()
 
     def _square(self, *_args):
         self._frame.height = self.width
@@ -230,7 +258,8 @@ class FolderTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
         self._placeholder.icon = "image" if self.is_current else "folder"
 
     def _sync_press(self, *_args):
-        self._image.overlay = 0.28 if self.state == "down" else 0.0
+        self._image.overlay = (0.45 if self.selected else
+                               0.28 if self.state == "down" else 0.0)
 
     def refresh_view_attrs(self, rv, index, data):
         self.rv = rv
@@ -248,6 +277,8 @@ class PhotoTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
     thumb_key = StringProperty("")
     thumb_url = StringProperty("")
     title = StringProperty("")
+    is_video = BooleanProperty(False)
+    selected = BooleanProperty(False)
     index = NumericProperty(0)
 
     def __init__(self, **kwargs):
@@ -262,10 +293,24 @@ class PhotoTile(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
         self.add_widget(image)
         self.add_widget(placeholder)
         self._init_thumb(image, placeholder)
-        self.bind(state=self._sync_press)
+        self._ticked = self._playable = None
+        self.bind(state=self._sync_press, selected=self._sync_selected,
+                  is_video=self._sync_video)
+
+    def _sync_selected(self, *_args):
+        self._ticked = _tick(self, self._ticked, self.selected)
+        self._sync_press()
+
+    def _sync_video(self, *_args):
+        self._playable = _mark(self, self._playable, self.is_video,
+                               icon="play", icon_scale=0.5,
+                               size=(dp(28), dp(28)),
+                               pos_hint={"x": 0.05, "y": 0.05})
+        self._placeholder.icon = "play" if self.is_video else "image"
 
     def _sync_press(self, *_args):
-        self._image.overlay = 0.28 if self.state == "down" else 0.0
+        self._image.overlay = (0.45 if self.selected else
+                               0.28 if self.state == "down" else 0.0)
 
     def refresh_view_attrs(self, rv, index, data):
         self.rv = rv
@@ -296,7 +341,8 @@ class EntryRow(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
     subtitle = StringProperty("")
     thumb_key = StringProperty("")
     thumb_url = StringProperty("")
-    kind = StringProperty("folder")      # folder | image | file
+    kind = StringProperty("folder")      # folder | image | video | file
+    selected = BooleanProperty(False)
     index = NumericProperty(0)
 
     def __init__(self, **kwargs):
@@ -316,6 +362,8 @@ class EntryRow(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
         frame.add_widget(image)
         frame.add_widget(placeholder)
         self.add_widget(frame)
+        self._frame = frame
+        self._playable = None
 
         text = BoxLayout(orientation="vertical", padding=(0, dp(10)))
         self._name = Body(font_size=T.FONT_MD, shorten=True,
@@ -333,22 +381,36 @@ class EntryRow(_Pressable, RecycleDataViewBehavior, ButtonBehavior,
 
         self._init_thumb(image, placeholder)
         self.bind(title=self._sync_text, subtitle=self._sync_text,
-                  kind=self._sync_text, state=self._sync_press)
+                  kind=self._sync_text, state=self._sync_press,
+                  selected=self._sync_selected)
+        # The highlight goes with the row: recycled rows move.
+        self.bind(pos=self._sync_press, size=self._sync_press)
+
+    def _sync_selected(self, *_args):
+        self._sync_text()
+        self._sync_press()
 
     def _sync_text(self, *_args):
         self._name.text = self.title
         self._meta.text = self.subtitle
         is_folder = self.kind == "folder"
-        self._placeholder.icon = "folder" if is_folder else (
-            "image" if self.kind == "image" else "photos")
+        self._placeholder.icon = "folder" if is_folder else {
+            "image": "image", "video": "play"}.get(self.kind, "photos")
         self._image.background = T.SURFACE_HI
-        self._chevron.opacity = 1 if is_folder else 0
+        self._playable = _mark(self._frame, self._playable,
+                               self.kind == "video", icon="play",
+                               icon_scale=0.5, size=(dp(20), dp(20)),
+                               pos_hint={"center_x": 0.5, "center_y": 0.5})
+        self._chevron.icon = "select" if self.selected else "chevron"
+        self._chevron.icon_scale = 0.9 if self.selected else 0.55
+        self._chevron.color = T.ACCENT if self.selected else T.TEXT_FAINT
+        self._chevron.opacity = 1 if is_folder or self.selected else 0
 
     def _sync_press(self, *_args):
         self.canvas.before.clear()
-        if self.state == "down":
+        if self.selected or self.state == "down":
             with self.canvas.before:
-                Color(*T.SURFACE_HI)
+                Color(*(T.ACCENT_DIM if self.selected else T.SURFACE_HI))
                 Rectangle(pos=self.pos, size=self.size)
 
     def refresh_view_attrs(self, rv, index, data):
@@ -373,6 +435,7 @@ class TileGrid(RecycleView):
     caption_height = NumericProperty(0)
 
     def __init__(self, viewclass, extra_height=0, caption_height=0, **kwargs):
+        kwargs.setdefault("effect_cls", SafeEffect)
         super().__init__(**kwargs)
         self.select_callback = None
         self.long_press_callback = None
@@ -433,6 +496,7 @@ class EntryList(RecycleView):
     """Vertically scrolling list of browser rows."""
 
     def __init__(self, **kwargs):
+        kwargs.setdefault("effect_cls", SafeEffect)
         super().__init__(**kwargs)
         self.select_callback = None
         self.long_press_callback = None

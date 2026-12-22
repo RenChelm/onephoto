@@ -15,6 +15,11 @@ refresh asks for exactly those: asking an old grant for a scope it never
 consented to is answered with ``invalid_grant``, which would sign the user
 out.  Backup checks :attr:`Authenticator.can_write` and, when it is false,
 sends the user through sign-in once more to approve the extra permission.
+
+The app and the backup process share the token file.  Each picks up what
+the other saved, and neither saves a refreshed token over a sign-out or a
+new sign-in that happened meanwhile.  Every sign-in gets a ``session`` id,
+so a backup can stop rather than carry on into another account.
 """
 
 import json
@@ -22,8 +27,11 @@ import os
 import stat
 import threading
 import time
+import uuid
 
 import requests
+
+from . import locks
 
 AUTH_HOST = "https://login.microsoftonline.com"
 # What a new sign-in asks for.  Files.ReadWrite covers backing pictures up
@@ -51,6 +59,10 @@ class Authenticator:
         self.tenant = tenant or "common"
         self.token_path = token_path
         self._lock = threading.Lock()
+        self._file_lock = token_path + ".lock"
+        self._stamp = None
+        self._pin = None               # (session,) once pinned
+        self.session = None
         self._access_token = None
         self._expires_at = 0.0
         self._refresh_token = None
@@ -69,11 +81,13 @@ class Authenticator:
 
     # -- token cache ------------------------------------------------------
     def _load(self):
+        self._stamp = locks.stamp(self.token_path)
         try:
             with open(self.token_path, "r", encoding="utf-8") as fh:
                 blob = json.load(fh)
         except (OSError, ValueError):
-            return
+            blob = {}
+        self.session = blob.get("session")
         self._refresh_token = blob.get("refresh_token")
         self._access_token = blob.get("access_token")
         self._expires_at = blob.get("expires_at", 0)
@@ -85,6 +99,21 @@ class Authenticator:
             self.granted = []
             self.account = {}
 
+    def reload(self):
+        """Pick up what the other process saved, if anything."""
+        if locks.stamp(self.token_path) != self._stamp:
+            self._load()
+
+    def pin(self):
+        """Work only for this sign-in from now on (the backup process)."""
+        self._pin = (self.session,)
+
+    def same_session(self):
+        """False once the pinned sign-in was signed out or replaced."""
+        self.reload()
+        return self._pin is None or (self._stamp is not None and
+                                     self._pin == (self.session,))
+
     def _store(self):
         blob = {
             "client_id": self.client_id,
@@ -93,8 +122,9 @@ class Authenticator:
             "expires_at": self._expires_at,
             "scopes": self.granted,
             "account": self.account,
+            "session": self.session,
         }
-        tmp = self.token_path + ".tmp"
+        tmp = "%s.%d.tmp" % (self.token_path, os.getpid())
         os.makedirs(os.path.dirname(self.token_path) or ".", exist_ok=True)
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(blob, fh)
@@ -103,6 +133,7 @@ class Authenticator:
         except OSError:
             pass
         os.replace(tmp, self.token_path)
+        self._stamp = locks.stamp(self.token_path)
 
     def _absorb(self, payload):
         self._access_token = payload["access_token"]
@@ -130,16 +161,15 @@ class Authenticator:
         return " ".join(names)
 
     def sign_out(self):
-        with self._lock:
+        with self._lock, locks.file_lock(self._file_lock):
             self._access_token = None
             self._refresh_token = None
             self._expires_at = 0
             self.granted = []
             self.account = {}
-        try:
-            os.remove(self.token_path)
-        except OSError:
-            pass
+            self.session = None
+            locks.remove(self.token_path)
+            self._stamp = None
 
     # -- device flow ------------------------------------------------------
     def begin_device_flow(self):
@@ -173,7 +203,8 @@ class Authenticator:
         )
         payload = _json(resp)
         if resp.status_code < 400:
-            with self._lock:
+            with self._lock, locks.file_lock(self._file_lock):
+                self.session = uuid.uuid4().hex
                 self._absorb(payload)
             return True
         error = payload.get("error", "")
@@ -192,11 +223,13 @@ class Authenticator:
     def access_token(self, force_refresh=False):
         """Return a usable bearer token, refreshing it when needed."""
         with self._lock:
-            fresh = self._access_token and time.time() < self._expires_at - EXPIRY_SKEW
-            if fresh and not force_refresh:
+            if not self.same_session():
+                raise AuthError("Signed out. Please sign in again.")
+            if self._fresh() and not force_refresh:
                 return self._access_token
             if not self._refresh_token:
                 raise AuthError("Signed out. Please sign in again.")
+            used = (self._refresh_token, self._access_token)
             resp = requests.post(
                 self._token_url,
                 data={
@@ -210,15 +243,28 @@ class Authenticator:
                 timeout=30,
             )
             payload = _json(resp)
-            if resp.status_code >= 400:
-                # A rejected refresh token is dead -- force a new sign-in.
-                if payload.get("error") in ("invalid_grant", "invalid_client"):
-                    self._refresh_token = None
-                    self._access_token = None
-                    self._store()
-                raise AuthError(_describe(payload, "Session expired."))
-            self._absorb(payload)
-            return self._access_token
+            # Not held during the request: signing out must not wait for it.
+            with locks.file_lock(self._file_lock):
+                same = self.same_session()
+                if not same or used != (self._refresh_token,
+                                        self._access_token):
+                    # The other process got there first.
+                    if same and self._fresh():
+                        return self._access_token
+                    raise AuthError("Signed out. Please sign in again.")
+                if resp.status_code >= 400:
+                    # A rejected refresh token is dead -- force a new sign-in.
+                    if payload.get("error") in ("invalid_grant",
+                                                "invalid_client"):
+                        self._refresh_token = self._access_token = None
+                        self._store()
+                    raise AuthError(_describe(payload, "Session expired."))
+                self._absorb(payload)
+                return self._access_token
+
+    def _fresh(self):
+        return bool(self._access_token and
+                    time.time() < self._expires_at - EXPIRY_SKEW)
 
 
 def _scope_names(scope_string):

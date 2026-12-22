@@ -7,8 +7,10 @@ flattens the whole subtree, that every folder is listed exactly once, that
 opening a tile shows only that folder's own pictures, and that navigation
 and the startup-folder setting behave.  Also: sorting, hidden albums, the
 listing cache, viewer prefetch order, downloads, chunked uploads, backup of
-phone folders and shared items, the write-access upgrade, and the Android
-build hook.  Android-only code (pyjnius) is not exercised here.
+phone folders and shared items, backups by the separate process, the
+write-access upgrade, managing files, zoom and video, and the Android
+build hook.  Android-only code
+(pyjnius) is not exercised here.
 
     python tools/selftest.py
 """
@@ -557,19 +559,25 @@ def test_sorting(app):
           titles(browser) == expected, str(titles(browser)))
 
     from onephoto.graph import Tally
-    check("folders with pictures first is on by default",
-          app.prefs.get("pictures_first") is True)
+    check("by default folders are plain A to Z, empty ones included",
+          app.prefs.get("empty_folders_last") is False)
+    browser._covers["2023"] = Tally(done=True)
+    browser._rerender()
+    check("so one found to hold no pictures keeps its place",
+          titles(browser) == expected, str(titles(browser)))
+    app.prefs.set("empty_folders_last", True)
+    browser.on_pre_enter()
     browser._covers["2023"] = Tally(done=True)          # counted: empty
     browser._covers["Screenshots"] = Tally(total=0)     # still counting
     browser._rerender()
     check("a folder found to hold no pictures moves after the others",
           titles(browser) == ["2024", "Screenshots", "Wallpapers", "2023"],
           str(titles(browser)))
-    app.prefs.set("pictures_first", False)
+    app.prefs.set("empty_folders_last", False)
     browser.on_pre_enter()
     check("switching it off in Settings keeps the plain sort order",
           titles(browser) == expected, str(titles(browser)))
-    app.prefs.set("pictures_first", True)
+    app.prefs.set("empty_folders_last", True)
     browser.on_pre_enter()
 
     browser._covers = {}
@@ -585,6 +593,8 @@ def test_sorting(app):
     check("and empty folders move last once, when counting is over",
           titles(browser) == ["2024", "Screenshots", "Wallpapers", "2023"],
           str(titles(browser)))
+    app.prefs.set("empty_folders_last", False)
+    browser.on_pre_enter()
     browser = open_grid(app)                # real counts again
 
     grid_data = browser.grid.data
@@ -615,7 +625,7 @@ def test_sorting(app):
           titles(browser) == order and browser._current_view is browser.grid,
           "calls=%s order=%s" % (graph.calls, titles(browser)))
 
-    browser.set_sort(SORT_NAME_DESC)
+    browser.set_folder_sort(SORT_NAME_DESC)
     kinds = [d["viewclass"] for d in browser.grid.data]
     check("Z to A reverses the folders and keeps them ahead of pictures",
           titles(browser) == expected[::-1] and
@@ -623,7 +633,10 @@ def test_sorting(app):
               i for i, k in enumerate(kinds) if k == "FolderTile"),
           str(titles(browser)))
     check("the sort order is remembered",
-          app.prefs.get("sort_order") == SORT_NAME_DESC)
+          app.prefs.get("folder_sort") == SORT_NAME_DESC and
+          browser.media_sort == SORT_NEWEST)
+    browser.set_folder_sort(SORT_NAME)
+    browser.set_folder_sort(SORT_NAME_DESC)
     browser.on_tile(tile_index(browser, "Screenshots"))
     wait_covers(browser, "the reordered tile")
     check("a tap still opens the folder under the finger after sorting",
@@ -631,16 +644,21 @@ def test_sorting(app):
     browser.go_back()
     wait_covers(browser)
 
+    browser.set_folder_sort(SORT_NAME)
     browser = open_grid(app, "Tokyo")
-    browser.set_sort(SORT_NEWEST)
     dates = [item.modified for item in browser._images]
-    check("newest first orders a folder's pictures by date",
+    check("a folder's pictures are newest first without being asked",
           dates == sorted(dates, reverse=True) and dates[0] > dates[-1],
           str(dates[:4]))
     check("the viewer gets the same order as the grid",
           [d["item_id"] for d in browser.grid.data] ==
           [i.id for i in browser._images])
-    browser.set_sort(SORT_NAME)
+    browser.set_media_sort(SORT_NAME)
+    by_name = [item.name for item in browser._images]
+    check("pictures can be ordered by name, apart from the folders",
+          by_name == sorted(by_name, key=natural_key) and
+          browser.folder_sort == SORT_NAME)
+    browser.set_media_sort(SORT_NEWEST)
 
 
 class GraphErrorForTests(Exception):
@@ -988,9 +1006,9 @@ def test_drive_index(app):
           graph.index.children("Studio") is None)
 
     # One addition, Studio and its 9 pictures deleted, one move, and the
-    # four bookkeeping values.
+    # five bookkeeping values.
     check("the sync that found changes saved just those rows, not the "
-          "whole index", written == 1 + 10 + 1 + 4 and
+          "whole index", written == 1 + 10 + 1 + 5 and
           len(index) > 5 * written,
           "%d rows written for %d items" % (written, len(index)))
     check("so nothing is left waiting to be saved", not index._dirty)
@@ -1259,7 +1277,7 @@ def test_drive_index(app):
 def test_viewer(app):
     print("\nviewer")
     from onephoto.ui.viewer import FULL_THUMB
-    images = app.graph.list_images("Tokyo")
+    images = app.graph.list_media("Tokyo")
     requested = []
     original = app.full_images.request
 
@@ -1289,9 +1307,14 @@ def test_viewer(app):
           str(full))
     check("prefetches queue behind the visible panes",
           full.index(ids[8]) < full.index(ids[6]), str(full))
-    check("the action bar offers share, open, edit, download and wallpaper",
+    check("the action bar offers share, edit, download, delete and more",
           [b._label.text for b in reversed(app.viewer.actions_bar.children)]
-          == ["Share", "Open in", "Edit", "Download", "Wallpaper"])
+          == ["Share", "Edit", "Download", "Delete", "More"])
+    more = [e[1] for e in app.viewer.more_entries(images[0])]
+    check("and More the rest: open in, wallpaper, rename, move, copy, "
+          "details", more == ["Open in another app", "Set as wallpaper",
+                              "Rename", "Move to...", "Copy to...",
+                              "Details"], str(more))
 
     from kivy.graphics.texture import Texture
     pager = app.viewer.pager
@@ -1405,7 +1428,7 @@ def test_viewer(app):
 def test_downloads(app):
     print("\ndownloads")
     from PIL import Image
-    images = app.graph.list_images("Iceland")
+    images = app.graph.list_media("Iceland")
     for index, item in enumerate(images[:3]):
         path = os.path.join(fakedrive.WORK, "original-%d.jpg" % index)
         Image.new("RGB", (40 + index, 30), (200, 80, 40)).save(path)
@@ -1436,7 +1459,7 @@ def test_downloads(app):
           saved == sorted(i.name for i in images[1:3]), str(saved))
 
     from onephoto.transfers import WALLPAPER_RENDITION, wallpaper_rendition
-    raw = app.graph.list_images("Iceland")[0]
+    raw = app.graph.list_media("Iceland")[0]
     raw.mime = "image/x-adobe-dng"
     check("JPEG wallpapers use the original, RAW ones a rendered JPEG",
           wallpaper_rendition(images[0]) is None and
@@ -1884,6 +1907,11 @@ def test_android_build(app):
             fh.write('<manifest xmlns:android="http://schemas.android.com/'
                      'apk/res/android"><application></application>'
                      '</manifest>')
+    java = os.path.join(dist, hook.ACTIVITY)
+    os.makedirs(os.path.dirname(java), exist_ok=True)
+    with open(java, "w") as fh:
+        fh.write("class PythonActivity {\n%s%s}\n"
+                 % (hook.ACTIVITY_FIELD, hook.P4A_UNPACK))
     here = os.getcwd()
     os.chdir(dist)
     try:
@@ -1907,6 +1935,55 @@ def test_android_build(app):
               "enableOnBackInvokedCallback") == "true")
     ET.fromstring(text.encode("utf-8"))
     check("the patched manifest is still well-formed XML", True)
+    android_ns = "{http://schemas.android.com/apk/res/android}"
+    services = {
+        node.get(android_ns + "name").rsplit(".", 1)[-1]: node
+        for node in ET.fromstring(text.encode("utf-8")).find(
+            "application").findall("service")}
+    check("both backup services are declared once, in one process of their "
+          "own, closed to other apps",
+          sorted(services) == ["BackupJobService", "BackupService"] and
+          text.count("org.onephoto.onephoto.BackupJobService") == 1 and
+          all(node.get(android_ns + "process") == ":backup" and
+              node.get(android_ns + "exported") == "false"
+              for node in services.values()), str(sorted(services)))
+    check("the job service can be bound by Android only, and the other may "
+          "run in the foreground to sync",
+          services["BackupJobService"].get(android_ns + "permission") ==
+          "android.permission.BIND_JOB_SERVICE" and
+          services["BackupService"].get(
+              android_ns + "foregroundServiceType") == "dataSync")
+    unpacking = open(java).read()
+    check("the activity unpacks under the lock the backup shares",
+          unpacking.count("Unpack.ensure") == 1 and
+          "unpackAsset" not in unpacking)
+    declared = next(line for line in spec_text.splitlines()
+                    if line.startswith("android.permissions"))
+    check("every touch goes through the back-swipe filter, patched in "
+          "exactly once",
+          unpacking.count("new org.onephoto.onephoto.BackSwipeFilter") == 1
+          and unpacking.count("dispatchTouchEvent(android") == 1)
+    manifest_root = ET.fromstring(text.encode("utf-8"))
+    players = [node for node in manifest_root.find("application").findall(
+        "activity") if node.get(android_ns + "name", "").endswith(
+            "VideoPlayerActivity")]
+    check("the video player is declared once, closed to other apps",
+          len(players) == 1 and
+          players[0].get(android_ns + "exported") == "false")
+    check("and the app may see who can edit a file",
+          len(manifest_root.findall("queries")) == 1 and
+          "android.intent.action.EDIT" in text)
+    check("the permissions background backup needs are asked for",
+          all(name in declared for name in (
+              "FOREGROUND_SERVICE_DATA_SYNC", "RECEIVE_BOOT_COMPLETED",
+              "WAKE_LOCK", "POST_NOTIFICATIONS")))
+    from onephoto import background
+    host = open(os.path.join(ROOT_DIR, "tools", "android", "java", "org",
+                             "onephoto", "onephoto",
+                             "BackupHost.java")).read()
+    check("Python and Java agree on what a backup is asked to do",
+          all("int %s = %d;" % (name, getattr(background, name)) in host
+              for name in ("SHARED", "FOLDERS", "MANUAL")))
     paths = os.path.join(dist, "src", "main", "res", "xml",
                          "onephoto_file_paths.xml")
     from onephoto import droid
@@ -2025,7 +2102,7 @@ def test_backup_screen(app):
         app.graph.upload = real_upload
     pump(0.4)
     recent = screen.status.recent
-    finished_rows = screen.recent_card.children
+    finished_rows = sorted(screen.recent_list.children, key=lambda r: r.y)
     check("finished files are listed, newest first, with how long they took",
           len(recent) >= 4 and recent[0].outcome == B.UPLOADED and
           recent[0].seconds > 0 and finished_rows and
@@ -2059,6 +2136,1084 @@ def test_backup_screen(app):
           time_left_text(600) == "about 10 minutes left" and
           time_left_text(5400) == "about 1 h 30 min left",
           "%s | %s" % (speed_text(2.5 * 1048576), time_left_text(5400)))
+
+
+def test_backup_updates(app):
+    print("\nbackup updates")
+    from onephoto import backup as B
+
+    service = B.BackupService(app, os.path.join(fakedrive.WORK, "updates"),
+                              None)
+    got = []
+    service.listeners.append(got.append)
+    service._set(state=B.RUNNING, total=600)
+    pump(0.1)
+    del got[:]
+    for index in range(500):
+        key = "/burst/%d.jpg" % index
+        service._file_begin(key, "%d.jpg" % index, 1000)
+        service._file_end(key, B.SKIPPED)
+    pump(0.6)
+    check("a burst of changes reaches the screens as one update, the newest",
+          1 <= len(got) <= 2 and got[-1].done == got[-1].skipped == 500,
+          "%d updates" % len(got))
+    del got[:]
+    service._set(state=B.IDLE)
+    service._set(state=B.RUNNING)
+    service._set(state=B.IDLE, message="3 uploaded")
+    pump(0.1)
+    check("changes of state are never merged away, and do not wait",
+          [s.state for s in got] == [B.IDLE, B.RUNNING, B.IDLE] and
+          got[-1].message == "3 uploaded", str([s.state for s in got]))
+
+    service._file_begin("/retry.jpg", "retry.jpg", 1000)
+    before = service.status.bytes_done
+    service._file_progress("/retry.jpg", 800)
+    service._file_progress("/retry.jpg", 16)
+    during = service.status.bytes_done - before
+    service._file_progress("/retry.jpg", 1000)
+    service._file_end("/retry.jpg", B.UPLOADED)
+    check("a retried piece is counted once, while it retries and after",
+          during == 16 and service.status.bytes_done - before == 1000 and
+          service.status.bytes_sent == 1000,
+          "%d then %d" % (during, service.status.bytes_done - before))
+    service._file_begin("/failed.jpg", "failed.jpg", 1000)
+    before = service.status.bytes_done
+    service._file_progress("/failed.jpg", 700)
+    service._file_progress("/failed.jpg", 100)
+    service._file_end("/failed.jpg", B.ERROR)
+    check("nor is one that fails after retrying",
+          service.status.bytes_done - before == 1000)
+
+    # The screen, fed snapshots by hand.
+    screen = app.backup_screen
+    app.manager.current = "backup"
+    pump(0.3)
+    status = B.BackupStatus()
+    status.state, status.total, status.done = B.RUNNING, 100, 10
+    status.files = tuple(B.FileProgress(k, k, 1000, 500, B.UPLOADING, 0)
+                         for k in "abc")
+    status.recent = tuple(B.Finished(str(i), "done%d.jpg" % i, 1000,
+                                     B.UPLOADED, 2.0, 500.0)
+                          for i in range(B.RECENT_LIMIT))
+    screen.render(status)
+    pump(0.2)
+    active = list(screen.active_card.children)
+    height, waiting = screen.active_card.height, screen.waiting.text
+    status.done, status.files = 11, status.files[1:]
+    screen.render(status)
+    pump(0.1)
+    check("between two files the rows and the waiting count hold still",
+          screen.active_card.height == height and
+          screen.active_card.children == active and
+          waiting == "87 more files waiting" and
+          screen.waiting.text == "86 more files waiting",
+          "%s | %s" % (waiting, screen.waiting.text))
+    status.files += (B.FileProgress("d", "d", 1000, 0, B.CHECKING, 0),)
+    screen.render(status)
+    pump(0.1)
+    check("and the next file takes the free row, in the same place",
+          screen.active_card.children == active and
+          screen._rows["d"] is active[-1])
+
+    listed = screen.recent_list
+    check("only the finished rows near the view exist",
+          0 < len(listed.children) < B.RECENT_LIMIT / 2,
+          "%d rows" % len(listed.children))
+    kept = {row.name.text: row for row in listed.children}
+    status.recent = (B.Finished("new", "new.jpg", 1000, B.UPLOADED, 2.0,
+                                500.0),) + status.recent[:-1]
+    screen.render(status)
+    pump(0.1)
+    shown = sorted(listed.children, key=lambda row: -row.y)
+    check("a new finished file goes on top and the rest keep their rows",
+          shown[0].name.text == "new.jpg" and
+          shown[1] is kept["done0.jpg"],
+          str([row.name.text for row in shown[:3]]))
+    scroll = listed._scroll
+    scroll.scroll_y = 0
+    pump(0.3)
+    last = min(listed.children, key=lambda row: row.y)
+    check("scrolling to the end brings the oldest into view",
+          last.name.text == status.recent[-1].name and
+          abs(last.y - listed.y) < 1 and
+          len(listed.children) < B.RECENT_LIMIT / 2,
+          last.name.text)
+
+    def sweep():
+        for step in list(range(20, -1, -1)) + list(range(21)):
+            scroll.scroll_y = step / 20.0
+            pump(0.02)
+        return set(listed.children) | set(listed._pool)
+
+    made = sweep()
+    check("scrolling up and down again makes no new rows",
+          sweep() == made and len(made) < B.RECENT_LIMIT / 2,
+          "%d rows" % len(made))
+    status.state, status.files = B.IDLE, ()
+    screen.render(status)
+    pump(0.1)
+    check("when the run ends no upload rows are left",
+          not screen.active_card.children and not screen.waiting.opacity)
+    screen.render(app.backup.snapshot())
+    app.manager.current = "browser"
+    pump(0.2)
+
+
+def test_background_backup(app):
+    print("\nbackup with the app closed")
+    from onephoto import auth as auth_module
+    from onephoto import backup as B
+    from onephoto import background as BG
+    from onephoto import worker as W
+    from onephoto.config import Config as Prefs
+    from onephoto.graph import Cancelled, GraphClient, UPLOAD_CHUNK
+    from onephoto.localmedia import DesktopLibrary
+
+    data_dir = os.path.join(fakedrive.WORK, "background")
+    phone = os.path.join(fakedrive.WORK, "background-phone")
+    camera = os.path.join(phone, "Camera")
+    os.makedirs(camera)
+    os.makedirs(data_dir)
+
+    def add_photo(name):
+        with open(os.path.join(camera, name), "wb") as fh:
+            fh.write(os.urandom(2000))
+
+    def sign_in(name):
+        with open(os.path.join(data_dir, "token.json"), "w") as fh:
+            json.dump({"client_id": BAKED_ID, "refresh_token": name,
+                       "access_token": name, "session": name,
+                       "expires_at": time.time() + 3600,
+                       "scopes": ["Files.ReadWrite"]}, fh)
+
+    class Host:
+        reason = 0
+
+        def stop_reason(self):
+            return self.reason
+
+        def user_stop(self):
+            self.reason = W.STOPPED_BY_USER
+
+        def progress(self, *_args):
+            pass
+
+        def attention(self, _text):
+            pass
+
+    class Launcher:
+        def __init__(self):
+            self.started, self.scheduled = [], []
+
+        def start(self, modes):
+            self.started.append(modes)
+
+        def schedule(self, *args):
+            self.scheduled.append(args)
+
+        def forget(self):
+            self.scheduled.append("forget")
+
+    http = fakedrive.FakeHTTP()
+
+    class Client(GraphClient):
+        def __init__(self, auth):
+            super().__init__(auth)
+            self.session = self.upload_http = http
+
+    prefs = Prefs(os.path.join(data_dir, "settings.json"))
+    prefs.set("client_id", BAKED_ID)
+    prefs.set_backup_folder(camera, True, "Camera", "Camera")
+    prefs.set_backup_dest(camera, "")
+    sign_in("first")
+    add_photo("one.jpg")
+    add_photo("two.jpg")
+
+    host = Host()
+    worker = W.Worker(data_dir, DesktopLibrary(phone), host)
+    paths = BG.Paths(data_dir)
+    real_client, W.GraphClient = W.GraphClient, Client
+    real_metered = W.droid.is_metered
+    try:
+        result = worker.run(W.SHARED | W.FOLDERS)
+        saved = BG.unpack_status(json.load(open(paths.status)))
+        check("a run Android starts backs up with no screens at all",
+              len(http.files) == 2 and saved.uploaded == 2 and
+              saved.state == B.IDLE and result.left == 0 and result.automatic,
+              "%d files, %s" % (len(http.files), saved.message))
+        check("and leaves the finished files for the app to list",
+              sorted(f.name for f in saved.recent) == ["one.jpg", "two.jpg"])
+        calls = []
+        real_request = http.request
+        http.request = lambda *a, **k: calls.append(a) or real_request(*a, **k)
+        result = worker.run(W.SHARED | W.FOLDERS)
+        http.request = real_request
+        check("with nothing new it does not touch the network",
+              not calls and result.left == 0, str(calls))
+
+        add_photo("three.jpg")
+        W.droid.is_metered = lambda: True
+        result = worker.run(W.SHARED | W.FOLDERS)
+        check("on mobile data an automatic run leaves folders for Wi-Fi",
+              len(http.files) == 2 and result.left == W.FOLDERS)
+        result = worker.run(W.SHARED | W.FOLDERS | W.MANUAL)
+        check("while Back up now uses any connection",
+              len(http.files) == 3 and result.left == 0)
+        W.droid.is_metered = real_metered
+
+        add_photo("four.jpg")
+        prefs.set("backup_auto", False)
+        result = worker.run(W.SHARED | W.FOLDERS)
+        check("switched off, nothing goes up by itself and the jobs end",
+              len(http.files) == 3 and not result.automatic)
+        prefs.set("backup_auto", True)
+
+        real_put = http.put
+
+        def slow_put(*args, **kwargs):
+            time.sleep(0.8)
+            return real_put(*args, **kwargs)
+
+        http.put = slow_put
+        for index in range(6):
+            add_photo("more%d.jpg" % index)
+        host.reason = W.STOPPED_BY_SYSTEM
+        result = worker.run(W.SHARED | W.FOLDERS)
+        saved = BG.unpack_status(json.load(open(paths.status)))
+        check("stopped by Android, it says paused and asks to carry on",
+              result.left == W.SHARED | W.FOLDERS and
+              saved.message == BG.PAUSED and len(http.files) < 10,
+              saved.message)
+        host.reason = 0
+        BG.touch(paths.stop)
+        result = worker.run(W.SHARED | W.FOLDERS)
+        check("stopped by the user, it does not",
+              result.left == 0 and host.reason == W.STOPPED_BY_USER and
+              not os.path.exists(paths.stop))
+        host.reason = 0
+        http.put = real_put
+        result = worker.run(W.SHARED | W.FOLDERS)
+        check("and a later run finishes the rest, each file once",
+              len(http.files) == 10 and result.left == 0,
+              "%d files" % len(http.files))
+    finally:
+        W.GraphClient = real_client
+        W.droid.is_metered = real_metered
+
+    launcher = Launcher()
+
+    class Owner:
+        pass
+
+    owner = Owner()
+    owner.prefs = prefs
+    owner.auth = auth_module.Authenticator(
+        BAKED_ID, token_path=os.path.join(data_dir, "token.json"))
+    remote = BG.RemoteBackup(owner, data_dir, None, launcher=launcher)
+    try:
+        check("the app, opened later, shows what was done while it was closed",
+              remote.status.recent and remote.last_run and
+              not remote.status.running)
+        remote.start_folders()
+        remote.poll()
+        check("Back up now hands the work to the backup process",
+              launcher.started == [BG.SHARED | BG.FOLDERS | BG.MANUAL] and
+              remote.status.running)
+        remote.app_closing()
+        check("closing the app schedules backups rather than stopping them",
+              launcher.scheduled == [(True, True)] and
+              not os.path.exists(paths.stop))
+        remote._starting = 0.0
+        dead = remote.status.copy()
+        dead.state = B.RUNNING
+        with open(paths.status, "w") as fh:
+            json.dump(BG.pack_status(dead, 0, ""), fh)
+        remote.poll()
+        check("a backup whose process was killed is shown as paused",
+              not remote.status.running and
+              remote.status.message == BG.PAUSED)
+
+        backup_auth = auth_module.Authenticator(
+            BAKED_ID, token_path=os.path.join(data_dir, "token.json"))
+        backup_auth.pin()
+        sign_in("second")
+        check("a run never carries on into another sign-in",
+              not backup_auth.same_session())
+        owner.auth.sign_out()
+        remote.reset()
+        check("signing out ends the jobs and forgets the file names",
+              launcher.scheduled[-1] == "forget" and
+              not remote.status.recent and not os.path.exists(paths.status))
+        try:
+            backup_auth.access_token(force_refresh=True)
+            refused = False
+        except auth_module.AuthError:
+            refused = True
+        check("and the backup cannot bring the sign-in back",
+              refused and not os.path.exists(paths.token))
+    finally:
+        remote._event.cancel()
+
+    local = B.BackupService(owner, data_dir, None)
+    local._file_begin("k", "private.jpg", 10)
+    local._file_end("k", B.UPLOADED)
+    local.reset()
+    check("signing out clears the Finished list",
+          not local.snapshot().recent)
+
+    client = GraphClient(fakedrive.FakeAuth())
+    big_http = fakedrive.FakeHTTP()
+    client.session = client.upload_http = big_http
+    data = os.urandom(UPLOAD_CHUNK * 2 + 1000)
+    resume = B._Resumes(os.path.join(data_dir, "uploads.json")).of(
+        "/v.mp4", len(data), None)
+    stop = threading.Event()
+
+    def stop_in_second_piece(sent, _total):
+        if sent > UPLOAD_CHUNK:
+            stop.set()
+
+    try:
+        try:
+            client.upload(io.BytesIO(data), len(data), "/v.mp4",
+                          resume=resume, cancel=stop,
+                          progress=stop_in_second_piece)
+            cut_short = False
+        except Cancelled:
+            cut_short = True
+        resumed = []
+        client.upload(io.BytesIO(data), len(data), "/v.mp4", resume=resume,
+                      on_resume=resumed.append,
+                      progress=lambda *_args: None)
+    finally:
+        client.shutdown()
+    check("a big upload cut short goes on from the last piece that arrived",
+          cut_short and resumed == [UPLOAD_CHUNK] and
+          big_http.files.get("/v.mp4") == data and resume.get() is None,
+          str(resumed))
+
+
+class Touch:
+    """A finger fed through Kivy's real input dispatch, in window pixels."""
+
+    count = 0
+
+    def __init__(self, x, y):
+        from kivy.input.motionevent import MotionEvent
+
+        class Event(MotionEvent):
+            def depack(self, args):
+                self.is_touch = True
+                self.sx, self.sy = args
+                self.profile = ["pos"]
+                super().depack(args)
+
+        Touch.count += 1
+        self.event = Event("selftest", "finger%d" % Touch.count,
+                           (x / Window.width, y / Window.height))
+
+    def _send(self, kind):
+        EventLoop.post_dispatch_input(kind, self.event)
+
+    def down(self):
+        self._send("begin")
+        return self
+
+    def to(self, x, y):
+        self.event.move((x / Window.width, y / Window.height))
+        self._send("update")
+        return self
+
+    def up(self):
+        self.event.update_time_end()
+        self._send("end")
+
+    def taken_away(self):
+        """As BackSwipeFilter.java delivers a touch Android cancelled."""
+        self.to(self.event.sx * Window.width - 4 * Window.width,
+                self.event.sy * Window.height).up()
+
+
+def dialogs():
+    return [child for child in Window.children
+            if child.__class__.__name__ in ("Confirm", "AskName", "Details")]
+
+
+def close_popups():
+    from kivy.uix.modalview import ModalView
+    for child in list(Window.children):
+        if isinstance(child, ModalView):
+            child.dismiss(animation=False)
+    pump(0.2)
+
+
+def test_counts(app):
+    print("\ncounts")
+    from onephoto.cache import ListingCache
+    from onephoto.graph import Cancelled, Tally
+    work = os.path.join(fakedrive.WORK, "counts")
+    graph = fakedrive.FakeGraph(CHILDREN, latency=0,
+                                listings=ListingCache(work))
+    folders, _files = graph.list_folder("Pictures")
+    real_fetch = graph._fetch_children
+    cancel = threading.Event()
+
+    def interrupted(item_id, select=None, cancel=None):
+        time.sleep(0.05)
+        if cancel is not None and cancel.is_set():
+            return [], False             # what the real pager returns
+        return real_fetch(item_id, select, cancel)
+
+    graph._fetch_children = interrupted
+    threading.Timer(0.02, cancel.set).start()
+    cut = graph.tally_folders(folders, cancel=cancel, max_age=0)
+    check("a count interrupted by opening a folder is never called finished",
+          not any(t.done for t in cut.values()), str(cut))
+    check("nor saved as the folder's count",
+          graph.saved_tallies(folders) == {},
+          str(graph.saved_tallies(folders)))
+    try:
+        graph.list_children("2024", cancel=cancel)
+        refused = False
+    except Cancelled:
+        refused = True
+    check("an interrupted listing is not passed off as the folder", refused)
+    graph.listings.put("tally", "2024", ["x", 0, 0])
+    check("counts saved by versions that had that bug are not believed",
+          "2024" not in graph.saved_tallies(folders))
+    graph.shutdown()
+
+    browser = open_grid(app)
+    shown = {d["title"]: d["subtitle"] for d in browser.grid.data
+             if d["viewclass"] == "FolderTile"}
+    for name in ("2023", "2024", "Screenshots", "Wallpapers"):
+        browser = open_grid(app)
+        seen = []
+        browser.count_label.bind(text=lambda _l, text: seen.append(text))
+        browser.on_tile(tile_index(browser, name))
+        wait_covers(browser, name)
+        check("opening %s shows the count its tile did, all the way in"
+              % name, shown[name] in browser.count_label.text and
+              all(shown[name] in text for text in seen if "photo" in text),
+              "%s vs %s" % (shown[name], seen))
+
+    browser = open_grid(app)
+    browser._got_saved_covers({"2024": Tally(total=3, done=True)})
+    check("a saved count arriving late does not undo the fresh one",
+          browser.count_of("2024").total == 56)
+
+
+def test_resume_scroll(app):
+    print("\ncoming back to the app")
+    from onephoto.ui.scrolling import SafeEffect, safe_position
+    browser = open_grid(app, "Tokyo")
+    grid = browser.grid
+    check("every scrolling view survives time away",
+          isinstance(grid.effect_y, SafeEffect) and
+          isinstance(browser.entry_list.effect_y, SafeEffect) and
+          isinstance(app.backup_screen.recent_list._scroll.effect_y,
+                     SafeEffect))
+
+    def in_view():
+        bottom = grid.scroll_y * (grid.layout.height - grid.height)
+        return sum(1 for cell in grid.layout.children
+                   if cell.top > bottom and cell.y < bottom + grid.height)
+
+    worst = None
+    for start, speed in ((0.5, 2500), (0.5, -2500), (0.98, -6000),
+                         (0.02, 6000)):
+        for away in (0.2, 0.7, 2, 60, 3600):
+            effect = grid.effect_y
+            effect.is_manual = False
+            effect.velocity = 0
+            effect.overscroll = 0
+            grid.scroll_y = start
+            pump(0.05)
+            effect.value = effect.min + (effect.max - effect.min) * start
+            effect.velocity = speed
+            effect.update_velocity(away)        # the first frame back
+            pump(0.1)
+            # A bounce past the end is fine; leaving the content is not, nor
+            # is not coming back from the bounce.
+            visible = in_view()
+            until = time.time() + 2.5
+            while not -0.02 < grid.scroll_y < 1.02 and time.time() < until:
+                pump(0.05)
+            if not visible or not in_view() or \
+                    not -0.02 < grid.scroll_y < 1.02:
+                worst = (start, speed, away, grid.scroll_y)
+                break
+    check("Photos is never blank after time away in the middle of a fling",
+          worst is None, str(worst))
+    grid.effect_y.velocity = 0
+    grid.scroll_y = 7.5
+    browser._remember_scroll()
+    check("and a position off the content is never remembered",
+          browser._scroll_memory[browser._view_key()] == 1.0 and
+          safe_position(float("nan")) == 1.0)
+    grid.scroll_y = 1
+
+    from PIL import Image
+    from kivy.graphics.context import get_context
+    from onephoto import cache as cache_module
+    path = os.path.join(fakedrive.WORK, "evicted.img")
+    Image.new("RGB", (16, 16), (200, 10, 10)).save(path, "JPEG")
+    got = []
+    cache_module.load_texture(path, got.append)
+    wait_for(lambda: got, "a thumbnail")
+    os.remove(path)
+    lost = []
+    guard = cache_module.reload_guard
+    saved_lost, guard.on_lost = guard.on_lost, lost.append
+    try:
+        get_context().reload()
+        error = ""
+    except Exception as exc:                            # noqa: BLE001
+        error = str(exc)
+    pump(0.2)
+    guard.on_lost = saved_lost
+    check("a reload of the GL context survives an evicted thumbnail",
+          not error and lost and path in lost[0] and
+          not os.path.exists(path), error or str(lost))
+
+
+def test_media(app):
+    print("\npictures and videos")
+    from onephoto import media
+    from onephoto.driveindex import DriveIndex
+    from onephoto.graph import DriveItem
+    from onephoto.sorting import sort_files
+
+    def item(name, mime="", modified="", **facets):
+        raw = dict({"id": name, "name": name,
+                    "lastModifiedDateTime": "2026-12-14T00:00:00Z",
+                    "file": {"mimeType": mime}}, **facets)
+        if modified:
+            raw["fileSystemInfo"] = {"lastModifiedDateTime": modified}
+        return DriveItem(raw)
+
+    clip = item("clip.mp4", "video/mp4", photo={"takenDateTime":
+                "2025-05-05T10:00:00Z"}, video={"width": 1920})
+    check("a phone video with OneDrive's photo facet is a video",
+          clip.is_video and not clip.is_image)
+    check("so are videos OneDrive gives no type for",
+          item("a.MOV", "application/octet-stream").is_video and
+          item("b", "", video={}).is_video)
+    old = item("old.jpg", "image/jpeg", "2019-01-02T00:00:00Z")
+    new = item("new.jpg", "image/jpeg", "2026-01-02T00:00:00Z")
+    doc = item("a-notes.txt", "text/plain", "2026-12-01T00:00:00Z")
+    ordered = [i.name for i in sort_files([old, doc, clip, new], "newest")]
+    check("pictures and videos mix by recency, by the file's own date and "
+          "not the upload's, and other files follow",
+          ordered == ["new.jpg", "clip.mp4", "old.jpg", "a-notes.txt"],
+          str(ordered))
+
+    graph = fakedrive.FakeGraph({"root": [
+        dict(clip.raw), dict(old.raw), dict(new.raw), dict(doc.raw)]},
+        latency=0)
+    index = DriveIndex(os.path.join(fakedrive.WORK, "media.db"), graph)
+    index.sync()
+    from_index = {i.name: (i.kind, i.modified[:10])
+                  for i in index.children("root")}
+    from_graph = {i.name: (i.kind, i.modified[:10])
+                  for i in (clip, old, new, doc)}
+    check("the drive copy and a plain listing agree on each file's kind and "
+          "date", from_index == from_graph, "%s %s" % (from_index,
+                                                       from_graph))
+    root = DriveItem({"id": graph.ROOT, "name": "root",
+                      "folder": {"childCount": 4}})
+    tally = index.tally([root])[graph.ROOT]
+    check("counts take videos in, and say how many",
+          (tally.total, tally.videos, tally.cover_id) == (3, 1, "new.jpg"),
+          str((tally.total, tally.videos, tally.cover_id)))
+
+    index._outdated = True
+    index.save()
+    index.close()
+    stale = DriveIndex(index.path, graph)
+    stale.load()
+    served = stale.ready and stale._outdated
+    stale._items["ghost"] = list(stale._items["old.jpg"])
+    stale.sync()
+    again = DriveIndex(index.path, graph)
+    again.load()
+    check("a drive copy with upload dates is rebuilt, serving until it is "
+          "done", served and again.ready and not again._outdated and
+          "ghost" not in again._items)
+    for one in (index, stale, again):
+        one.close()
+    graph.shutdown()
+
+    from onephoto.ui.tiles import PhotoTile
+    tile = PhotoTile(size=(100, 100))
+    tile.is_video = True
+    badge = tile._playable
+    tile.is_video = False
+    check("a video's tile has a play badge, gone when the tile is reused",
+          badge is not None and badge.opacity == 0)
+
+    work = os.path.join(fakedrive.WORK, "types")
+    os.makedirs(work, exist_ok=True)
+
+    def real(name, head):
+        path = os.path.join(work, name)
+        with open(path, "wb") as fh:
+            fh.write(head + b"\0" * 40)
+        return media.real_type(path, name, "application/octet-stream")
+
+    check("a file's real type is read before editors are asked for",
+          real("a.heic", b"\0\0\0\x18ftypheic") == "image/heic" and
+          real("b", b"\xff\xd8\xff\xe0") == "image/jpeg" and
+          real("c.dng", b"II*\0") == "image/x-adobe-dng" and
+          real("d.webp", b"RIFF1234WEBP") == "image/webp")
+
+
+def test_files(app):
+    print("\nmanaging files")
+    from onephoto.ui.manage import free_name
+    graph = app.graph
+    files = app.files
+    for folder, names in (("Work", ["a.jpg", "b.jpg", "c.jpg"]),
+                          ("Other", ["a.jpg"])):
+        graph.add_item("root", {
+            "id": folder, "name": folder, "folder": {"childCount": len(names)},
+            "parentReference": {"path": "/drive/root:"}})
+        for name in names:
+            graph.add_item(folder, {
+                "id": "%s-%s" % (folder, name), "name": name, "size": 4096,
+                "file": {"mimeType": "image/jpeg"}, "image": {},
+                "lastModifiedDateTime": "2026-01-01T00:00:00Z",
+                "parentReference": {"path": "/drive/root:/%s" % folder}})
+    work = {"id": "Work", "name": "Work", "path": "/Work"}
+    other = {"id": "Other", "name": "Other", "path": "/Other"}
+
+    def names(folder):
+        return sorted(k["name"] for k in graph.children.get(folder, []))
+
+    def item(name):
+        return next(i for i in graph.list_children("Work", max_age=0)
+                    if i.name == name)
+
+    def settle():
+        files.pool.submit(lambda: None).result()
+        pump(0.3)
+
+    browser = open_grid(app, "Work")
+    menu_entries = [e[1] for e in files.entries([item("a.jpg")], work)]
+    check("every file offers rename, move, copy, details and delete",
+          menu_entries == ["Rename", "Move to...", "Copy to...", "Details",
+                           "Delete"], str(menu_entries))
+
+    confirm = files.ask_delete([item("a.jpg")], work)
+    pump(0.3)
+    check("delete asks first, and says it goes to the recycle bin",
+          names("Work") == ["a.jpg", "b.jpg", "c.jpg"] and
+          "recycle bin" in confirm.message.text)
+    confirm.dismiss(animation=False)
+    settle()
+    twice = []
+    from onephoto.ui.dialogs import Confirm
+    asking = Confirm("Sure?", "", "Yes", lambda: twice.append(1))
+    asking._yes()
+    asking._yes()
+    check("a confirmation acts once however often it is tapped",
+          twice == [1])
+    from onephoto.ui.manage import placed
+    from onephoto.graph import DriveItem as Item
+    check("download links in OneDrive's answers are not kept",
+          not any(key.startswith("@") for key in placed(
+              Item({"id": "x", "name": "x"}), "root", "/",
+              Item({"id": "x", "name": "y",
+                    "@microsoft.graph.downloadUrl": "https://x"})).raw))
+    check("saying no deletes nothing",
+          "a.jpg" in names("Work") and not graph.session.changes)
+
+    files.rename(item("b.jpg"), work, "renamed.jpg")
+    settle()
+    check("rename renames, and the screen follows",
+          "renamed.jpg" in names("Work") and "renamed.jpg" in
+          [i.name for i in browser._images],
+          str([i.name for i in browser._images]))
+    files.rename(item("renamed.jpg"), work, "c.jpg")
+    settle()
+    check("renaming onto a name already taken changes nothing",
+          names("Work") == ["a.jpg", "c.jpg", "renamed.jpg"])
+
+    files.move([item("renamed.jpg")], work, other)
+    settle()
+    check("move moves, and it leaves the folder on screen",
+          "renamed.jpg" in names("Other") and
+          "renamed.jpg" not in names("Work") and
+          "renamed.jpg" not in [i.name for i in browser._images])
+    files.move([item("a.jpg")], work, other)
+    settle()
+    check("a move never replaces a file of the same name",
+          "a.jpg" in names("Work") and names("Other").count("a.jpg") == 1)
+    files.copy([item("a.jpg")], work, other)
+    settle()
+    check("a copy onto a taken name gets a number",
+          "a (2).jpg" in names("Other") and "a.jpg" in names("Work"),
+          str(names("Other")))
+    check("numbering keeps the extension, and a folder's dots",
+          free_name("x.tar", {"x.tar", "x (2).tar"}) == "x (3).tar" and
+          free_name("v1.2", {"v1.2"}, True) == "v1.2 (2)")
+
+    files.new_folder(work, "Sub")
+    settle()
+    made = [f for f in graph.list_folder("Work")[0] if f.name == "Sub"]
+    check("new folders can be made", made and "Sub" in titles(browser),
+          str(titles(browser)))
+    inside = {"id": made[0].id, "name": "Sub", "path": "/Work/Sub"}
+    root = {"id": "root", "name": "OneDrive", "path": "/"}
+    work_item = next(f for f in graph.list_folder("root")[0]
+                     if f.name == "Work")
+    files.move([work_item], root, inside)
+    settle()
+    check("a folder cannot be moved into itself",
+          "Work" in names("root"))
+
+    from onephoto.graph import GraphError
+    try:
+        graph.delete("root")
+        root_safe = False
+    except GraphError:
+        root_safe = True
+    check("the top of the drive cannot be deleted", root_safe)
+
+    from kivy.graphics import Color as ColorInstruction
+    from onephoto.ui.widgets import Field
+    field = Field(text="name.jpg")
+    pump(0.1)
+    colours = [i for i in field.canvas.before.children
+               if isinstance(i, ColorInstruction)]
+    check("typed text is drawn in the text colour, not the border's",
+          colours and all(abs(a - b) < 0.01 for a, b in zip(
+              colours[-1].rgba, field.foreground_color)),
+          str([c.rgba for c in colours]))
+
+    from onephoto.ui.dialogs import detail_rows, name_problem
+    check("names OneDrive refuses are caught as they are typed",
+          name_problem("a/b") and name_problem("") and name_problem("end.")
+          and not name_problem("Holiday 2026.jpg"))
+    raw = dict(item("a.jpg").raw, size=3 * 1024 * 1024,
+               image={"width": 4000, "height": 3000},
+               photo={"cameraMake": "Samsung", "cameraModel": "S20",
+                      "fNumber": 1.8, "iso": 50, "exposureNumerator": 1,
+                      "exposureDenominator": 120,
+                      "takenDateTime": "2026-02-03T04:05:06Z"})
+    from onephoto.graph import DriveItem
+    rows = dict(detail_rows(DriveItem(raw)))
+    check("details show name, type, size, place, resolution, dates and "
+          "camera",
+          rows["Name"] == "a.jpg" and "Picture" in rows["Type"] and
+          rows["Size"] == "3.0 MB (3,145,728 bytes)" and
+          rows["Location"] == "OneDrive/Work" and
+          rows["Resolution"].startswith("4000 x 3000") and
+          "2026" in rows["Taken"] and rows["Camera"] == "Samsung S20" and
+          "ISO 50" in rows["Exposure"], str(rows))
+    dialog = files.details(item("a.jpg"))
+    pump(0.4)
+    check("and open in a dialog", dialog in dialogs() and
+          ("Name", "a.jpg") in dialog.values)
+    moved_back = []
+    real_back = app.go_back
+    app.go_back = lambda: moved_back.append(1) or True
+    app._back_at = 0
+    app.on_back_gesture()
+    app.go_back = real_back
+    pump(0.4)
+    check("a back swipe closes a dialog, not the screen under it",
+          not dialogs() and not moved_back)
+
+    browser = open_grid(app, "Work")
+    first = [d["viewclass"] for d in browser.grid.data].index("PhotoTile")
+    browser.start_selection()
+    browser.on_tile(first)
+    browser.on_tile(first + 1)
+    check("items can be selected together",
+          len(browser.selected) == 2 and browser.bar.title == "2 selected"
+          and app.manager.current == "browser" and
+          browser.grid.data[first]["selected"])
+    pump(0.2)
+    check("the selection bar leaves no gap above the grid",
+          abs(browser.grid.top - browser.content.top) < 1,
+          "%s %s" % (browser.grid.top, browser.content.top))
+    check("back ends selecting without leaving the folder",
+          browser.go_back() and browser.selected is None and
+          browser.current["id"] == "Work")
+
+    app.prefs.set("backup_root", "/Work/Backups")
+    app.prefs.relocate("/Work", "/Kept/Work")
+    check("settings follow a folder that moved",
+          app.prefs.get("backup_root") == "/Kept/Work/Backups")
+    app.prefs.set("backup_root", "/Pictures/OnePhoto Backup")
+
+    app.open_viewer(browser._images, 0)
+    wait_for(lambda: app.viewer.pager.items, "the viewer")
+    shown = app.viewer.current_item
+    files.delete([shown], work)
+    settle()
+    check("deleting from the viewer moves on to the next picture",
+          app.manager.current == "viewer" and
+          app.viewer.current_item.id != shown.id and
+          shown.name not in names("Work"))
+    files.delete([app.viewer.current_item], work)
+    settle()
+    check("and closes it after the last", app.manager.current == "browser")
+
+    can_write, app.auth.granted = app.auth.granted, ["Files.Read.All"]
+    asked = []
+    real_ask = app.request_write_access
+    app.request_write_access = asked.append
+    try:
+        files.ask_delete([work_item], root)
+    finally:
+        app.auth.granted = can_write
+        app.request_write_access = real_ask
+    check("a read-only sign-in is asked for permission, not failed",
+          asked and not dialogs() and "Work" in names("root"))
+
+    from onephoto.driveindex import DriveIndex
+    index = DriveIndex(os.path.join(fakedrive.WORK, "manage.db"), graph)
+    index.sync()
+    graph.index = index
+    try:
+        root_item = graph.list_children("root")
+        target = next(i for i in root_item if i.name == "Other")
+        files.delete([target], root)
+        settle()
+        check("with the drive copy, a change shows before any sync",
+              "Other" not in [i.name for i in graph.list_children("root")]
+              and "Other" not in names("root"))
+    finally:
+        graph.index = None
+        index.close()
+    files.delete([work_item], root)
+    settle()
+    check("a folder can be deleted", "Work" not in names("root"))
+    close_popups()
+
+
+def test_zoom_and_video(app):
+    print("\nzoom and video")
+    browser = open_grid(app, "Tokyo")
+    app.open_viewer(browser._images, 3)
+    wait_for(lambda: app.viewer.pager.items, "the viewer")
+    pump(0.4)
+    pager = app.viewer.pager
+    pane = pager.panes[1]
+    cx, cy = Window.width / 2.0, Window.height / 2.0
+    one = Touch(cx - 40, cy).down()
+    two = Touch(cx + 40, cy).down()
+    for step in range(1, 7):
+        one.to(cx - 40 - 10 * step, cy)
+        two.to(cx + 40 + 10 * step, cy)
+    pinched = pane.scale
+    check("two fingers apart zoom in, about where they are",
+          abs(pinched - 2.5) < 0.05 and abs(pane.pan[0]) < 2,
+          "%.2f %s" % (pinched, pane.pan))
+    check("the picture itself grows with it",
+          abs(pane.image.width - pane.width * pinched) < 2)
+    two.up()
+    one.to(cx - 60, cy)
+    one.up()
+    pump(0.3)
+    check("the finger left over moves the picture, and is no tap or swipe",
+          pager.index == 3 and pane.zoomed and pane.pan[0] > 5 and
+          app.viewer._chrome_visible, "%s %s" % (pager.index, pane.pan))
+    pane.drag(10 ** 5, 10 ** 5)
+    check("a zoomed picture cannot be dragged off the screen",
+          pane.pan[0] <= pane.width * (pane.scale - 1) / 2.0 + 1)
+    one = Touch(cx - 150, cy).down()
+    two = Touch(cx + 150, cy).down()
+    for step in range(1, 7):
+        one.to(cx - 150 + 20 * step, cy)
+        two.to(cx + 150 - 20 * step, cy)
+    one.up()
+    two.up()
+    pump(0.3)
+    check("and pinching back in unzooms", not pane.zoomed and
+          pager.index == 3, str(pane.scale))
+    pane.zoom_about(pane.center, pane.center, 100)
+    check("zoom has a limit", pane.scale == 8.0)
+    pane.reset_zoom()
+
+    Touch(cx, cy).down().to(cx - 30, cy).taken_away()
+    pump(0.5)
+    check("a swipe Android takes away does not turn the page",
+          pager.index == 3 and pager.offset == 0)
+    Touch(cx + 100, cy + 100).down().taken_away()
+    pump(0.3)
+    check("nor does one count as a tap", app.viewer._chrome_visible)
+    app.close_viewer()
+    pump(0.4)
+
+    tapped = []
+    saved, browser.grid.select_callback = (browser.grid.select_callback,
+                                           tapped.append)
+    tile = max(browser.grid.layout.children, key=lambda cell: cell.y)
+    where = tile.to_window(tile.center_x, tile.center_y)
+    for held in (0.0, 0.15):             # before and after the list hands on
+        touch = Touch(*where).down()
+        pump(held)
+        touch.taken_away()
+        pump(0.4)
+    check("a cancelled touch on a picture does not open it", not tapped,
+          str(tapped))
+    check("and does not move the list", abs(browser.grid.scroll_y - 1) < .01)
+    touch = Touch(*where).down()
+    pump(0.15)
+    touch.up()
+    pump(0.4)
+    browser.grid.select_callback = saved
+    check("while an ordinary tap still does", len(tapped) == 1, str(tapped))
+
+    from onephoto import droid as droid_module
+    from onephoto.graph import DriveItem
+    clip = DriveItem({"id": "clip1", "name": "clip.mp4", "size": 9,
+                      "file": {"mimeType": "video/mp4"}, "video": {}})
+    app.open_viewer([clip], 0)
+    wait_for(lambda: app.viewer.current_item is not None and
+             app.viewer.current_item.id == "clip1", "the video")
+    pump(0.4)
+    check("a video shows a play button",
+          app.viewer.pager.panes[1].play.opacity == 1)
+    played = []
+    real_play = droid_module.play_video
+    real_url = app.graph.stream_url
+    droid_module.play_video = lambda *args: played.append(args) or True
+    app.graph.stream_url = lambda item_id: "https://stream/" + item_id
+    try:
+        touch = Touch(cx, cy).down()
+        touch.up()
+        wait_for(lambda: played, "the player")
+    finally:
+        droid_module.play_video = real_play
+        app.graph.stream_url = real_url
+    check("tapping it plays it in the app, streamed",
+          played == [("https://stream/clip1", "clip.mp4")], str(played))
+    more = [e[1] for e in app.viewer.more_entries(clip)]
+    check("a video is not offered as wallpaper",
+          "Set as wallpaper" not in more and "Details" in more)
+    app.close_viewer()
+    pump(0.3)
+
+    picture = os.path.join(fakedrive.WORK, "edit-me")
+    with open(picture, "wb") as fh:
+        fh.write(b"GIF89a" + b"\0" * 20)
+    asked = []
+    saved_droid = (droid_module.IS_ANDROID, droid_module.editors)
+    saved_fetch = app.actions._with_file
+    droid_module.IS_ANDROID = True
+    droid_module.editors = lambda *a, **k: asked.append((a, k)) or [
+        ("p/one", "Editor One")]
+    app.actions._with_file = lambda item, then, **_k: then(picture)
+    try:
+        app.actions.edit(DriveItem({
+            "id": "g", "name": "anim", "image": {},
+            "file": {"mimeType": "application/octet-stream"}}))
+    finally:
+        droid_module.IS_ANDROID, droid_module.editors = saved_droid
+        app.actions._with_file = saved_fetch
+    check("Edit asks for apps by the file's real type, strictly for "
+          "formats few can edit",
+          asked == [((picture, "image/gif"), {"exact": True})], str(asked))
+    close_popups()
+
+
+def test_video_backup(app):
+    print("\nvideo backup")
+    from onephoto import backup as B
+    from onephoto import droid as droid_module
+    from onephoto.localmedia import AndroidLibrary, DesktopLibrary
+    from onephoto.graph import UPLOAD_CHUNK
+
+    class Cursor:
+        def __init__(self, rows):
+            self.rows, self.at = rows, -1
+
+        def moveToNext(self):
+            self.at += 1
+            return self.at < len(self.rows)
+
+        def getString(self, column):
+            return str(self.rows[self.at][column])
+
+        def getLong(self, column):
+            return self.rows[self.at][column]
+
+        def getColumnIndex(self, _column):
+            return 7
+
+        def isNull(self, _column):
+            return False
+
+        def close(self):
+            pass
+
+    class Table:
+        def __init__(self, name):
+            self.EXTERNAL_CONTENT_URI = self
+            self.name = name
+
+        def toString(self):
+            return "content://media/%s" % self.name
+
+    rows = {"images": [(1, "p.jpg", 10, 5, "image/jpeg", "b", "Camera",
+                        "DCIM/Camera/")],
+            "video": [(1, "v.mp4", 99, 6, "video/mp4", "b", "Camera",
+                       "DCIM/Camera/")]}
+
+    class Resolver:
+        def query(self, table, *_args):
+            return Cursor(rows[table.name])
+
+    class Context:
+        def getContentResolver(self):
+            return Resolver()
+
+    saved = (droid_module._media_tables, droid_module._context,
+             droid_module.sdk_int)
+    droid_module._media_tables = lambda: [("image", Table("images")),
+                                          ("video", Table("video"))]
+    droid_module._context = Context
+    droid_module.sdk_int = lambda: 33
+    try:
+        found = {e.name: e for e in AndroidLibrary().media(["b"])}
+    finally:
+        (droid_module._media_tables, droid_module._context,
+         droid_module.sdk_int) = saved
+    check("backup reads the phone's videos as well as its pictures",
+          sorted(found) == ["p.jpg", "v.mp4"] and
+          found["v.mp4"].source == "content://media/video/1" and
+          found["v.mp4"].mime == "video/mp4")
+
+    phone = os.path.join(fakedrive.WORK, "video-phone")
+    camera = os.path.join(phone, "Camera")
+    os.makedirs(camera)
+    data = os.urandom(UPLOAD_CHUNK + 4321)
+    with open(os.path.join(camera, "VID_0001.mp4"), "wb") as fh:
+        fh.write(data)
+
+    class Prefs:
+        backup_folders = {camera: {"name": "Camera", "decided": True}}
+        decided_backup_folders = backup_folders
+
+        def get(self, _key, default=None):
+            return "/VideoBackup"
+
+    class Owner:
+        pass
+
+    owner = Owner()
+    owner.prefs, owner.auth, owner.graph = Prefs(), app.auth, app.graph
+    service = B.BackupService(owner, os.path.join(fakedrive.WORK, "video-b"),
+                              DesktopLibrary(phone))
+    service.run(True)
+    check("a video over one piece long is backed up whole",
+          app.graph.session.files.get("/VideoBackup/Camera/VID_0001.mp4")
+          == data, service.status.message)
 
 
 def test_perf_log(app):
@@ -2284,68 +3439,11 @@ def test_back_key(app):
     app.close_settings_screen()
     pump(0.6)
 
-    # The touch that begins a back swipe arrives as a tap first.
-    class EdgeTouch:
-        def __init__(self, x):
-            self.x, self.y = x, 400
-
-    def photos_in(folder_parent, folder):
-        browser = open_grid(app, folder_parent)
-        browser.on_tile(tile_index(browser, folder))
-        wait_covers(browser, folder)
-        return browser, [d["viewclass"] for d in
-                         browser.grid.data].index("PhotoTile")
-
-    check("off Android there is no gesture edge zone",
-          app.edge_zone == (0, 0) and droid_module.gesture_edges() is None)
-    app.edge_zone = (30, 30)
-    try:
-        browser, first = photos_in("2024", "Iceland")
-        app._note_touch(None, EdgeTouch(10))     # the swipe's first touch
-        browser.on_tile(first)                   # ...cancelled into a tap
-        pump(0.05)
-        app._back_at = 0
-        app.on_back_gesture()                    # ...then the back itself
-        wait_covers(browser, "2024")
-        pump(0.5)                                # let the slides finish
-        check("a back swipe whose first touch opened a picture goes back "
-              "from where the swipe began", app.manager.current == "browser"
-              and browser.current["name"] == "2024" and
-              [c.name for c in app.manager.children] == ["browser"],
-              "%s %s" % (app.manager.current, browser.current["name"]))
-
-        browser, first = photos_in("2024", "Iceland")
-        app._note_touch(None, EdgeTouch(200))    # an ordinary tap
-        browser.on_tile(first)
-        pump(0.4)
-        app._back_at = 0
-        app.on_back_gesture()
-        pump(0.4)
-        check("a tap away from the edges then back just closes the picture",
-              app.manager.current == "browser" and
-              browser.current["name"] == "Iceland", browser.current["name"])
-
-        app._note_touch(None, EdgeTouch(Window.width - 5))  # right edge
-        app._back_at = 0
-        app.on_back_gesture()
-        wait_covers(browser, "2024")
-        check("an edge touch that opened nothing is an ordinary back",
-              browser.current["name"] == "2024", browser.current["name"])
-
-        browser, first = photos_in("2024", "Iceland")
-        app._note_touch(None, EdgeTouch(10))
-        browser.on_tile(first)
-        pump(0.4)
-        app._edge_touch = (app._edge_touch[0] - 5, app._edge_touch[1])
-        app._back_at = 0
-        app.on_back_gesture()
-        pump(0.4)
-        check("an edge touch from a while ago is left alone",
-              app.manager.current == "browser" and
-              browser.current["name"] == "Iceland", browser.current["name"])
-    finally:
-        app.edge_zone = (0, 0)
-        app._edge_touch = None
+    # Back swipes' first touches are dropped in Java, not undone here.
+    check("the app no longer undoes edge touches after the fact",
+          not any(hasattr(app, name) for name in (
+              "edge_zone", "_note_touch", "_undo_edge_touch", "_read_edges"))
+          and not hasattr(droid_module, "gesture_edges"))
 
     # Android 13+ back swipes come through a callback, not the back key.
     import main as main_module
@@ -2419,6 +3517,14 @@ def main():
             test_scopes(app)
             test_android_build(app)
             test_backup_screen(app)
+            test_backup_updates(app)
+            test_background_backup(app)
+            test_counts(app)
+            test_resume_scroll(app)
+            test_media(app)
+            test_files(app)
+            test_zoom_and_video(app)
+            test_video_backup(app)
             test_perf_log(app)
             test_back_key(app)
         except Exception as exc:                       # noqa: BLE001

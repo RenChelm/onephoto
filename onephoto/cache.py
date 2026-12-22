@@ -21,6 +21,7 @@ import shutil
 import threading
 import time
 import queue
+import weakref
 from collections import OrderedDict
 
 import requests
@@ -28,6 +29,7 @@ from requests.adapters import HTTPAdapter
 from kivy.cache import Cache
 from kivy.clock import Clock
 from kivy.core.image import ImageLoader
+from kivy.graphics.context import get_context
 from kivy.loader import Loader
 
 from . import perf
@@ -134,6 +136,10 @@ class ImageCache:
             os.remove(path)
         except OSError:
             pass
+
+    def files_lost(self, paths):
+        """These files are no longer on disk."""
+        self._present -= set(paths)
 
     def _touch(self, path):
         """Mark a file used, for pruning; once per run, off the main thread."""
@@ -481,6 +487,70 @@ def _keep_big(path):
         Loader.remove_from_cache(_big_paths.pop(0))
 
 
+# 1x1, transparent: what stands in for a vanished file during a reload.
+_BLANK_PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
+    "890000000d4944415478da63606060600000000500017aa85750000000004945"
+    "4e44ae426082")
+
+
+class ReloadGuard:
+    """Lets the GL context reload when thumbnails have left the cache.
+
+    When Android has dropped the GL context while the app was away, Kivy
+    reads every texture back from the file it came from -- and one file
+    missing (pruned, or the cache emptied by Android) aborts the whole
+    reload, leaving the app's drawing gone.  A blank stands in for the
+    length of the reload, and ``on_lost`` then has the screens fetch again.
+    """
+
+    def __init__(self):
+        self._paths = weakref.WeakKeyDictionary()   # texture -> its file
+        self._stood_in = []
+        self.on_lost = None
+        self._installed = False
+
+    def install(self):
+        if self._installed:
+            return
+        self._installed = True
+        context = get_context()
+        context.add_reload_observer(self.before, before=True)
+        context.add_reload_observer(self.after)
+
+    def watch(self, texture, path):
+        if texture is not None:
+            self._paths[texture] = path
+
+    def before(self, _context):
+        self._stood_in = []
+        for path in set(self._paths.values()):
+            if os.path.exists(path):
+                continue
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(_BLANK_PNG)
+                self._stood_in.append(path)
+            except OSError:
+                pass
+
+    def after(self, _context):
+        lost, self._stood_in = self._stood_in, []
+        for path in lost:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            Loader.remove_from_cache(path)
+        if lost and self.on_lost:
+            on_lost = self.on_lost
+            Clock.schedule_once(lambda _dt: on_lost(set(lost)))
+
+
+reload_guard = ReloadGuard()
+
+
 def _decode(filename):
     """Loader callback: decode a file, or hand back Kivy's error image.
 
@@ -513,7 +583,10 @@ def load_texture(path, callback, big=False):
             Loader.remove_from_cache(path)
             callback(None)
             return
-        callback(getattr(image, "texture", None))
+        texture = getattr(image, "texture", None)
+        reload_guard.install()
+        reload_guard.watch(texture, path)
+        callback(texture)
 
     proxy = Loader.image(path, load_callback=_decode)
     if proxy.loaded:

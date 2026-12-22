@@ -49,5 +49,19 @@ def human_size(num_bytes):
     return "%d B" % size
 
 
+def media_text(total, videos=0, partial=False):
+    """'56 photos', '54 photos, 2 videos', '40+ photos'; "" for none."""
+    if not total:
+        return ""
+    if partial:
+        return "%d+ %s" % (total, "photos & videos" if videos else "photos")
+    parts = []
+    if total > videos:
+        parts.append(plural(total - videos, "photo"))
+    if videos:
+        parts.append(plural(videos, "video"))
+    return ", ".join(parts)
+
+
 def plural(count, singular, suffix="s"):
     return "%d %s%s" % (count, singular, "" if count == 1 else suffix)

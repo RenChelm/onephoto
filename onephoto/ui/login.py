@@ -13,13 +13,13 @@ import threading
 from kivy.clock import Clock
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
 from .. import theme as T
 from ..auth import AuthError, AuthPending
 from ..device import copy_text, open_url
 from .base import Page
+from .scrolling import scroll_view
 from .widgets import Body, Field, Icon, RoundedButton, Toast
 
 DEFAULT_VERIFY_URL = "https://microsoft.com/devicelogin"
@@ -39,7 +39,7 @@ class LoginScreen(Page):
         self._asking_for_id = False
         self.upgrading = False         # approving write access for backup
 
-        scroll = ScrollView(do_scroll_x=False)
+        scroll = scroll_view()
         root = BoxLayout(orientation="vertical", padding=(dp(24), dp(28)),
                          spacing=dp(14), size_hint_y=None)
         root.bind(minimum_height=root.setter("height"))

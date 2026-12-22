@@ -47,7 +47,18 @@ android.presplash_color = #101014
 # for only when the user opens that screen.
 # WRITE_EXTERNAL_STORAGE: saving downloads on Android 9 and older; Android 10+
 # saves through MediaStore, which needs no permission.
-android.permissions = INTERNET, ACCESS_NETWORK_STATE, SET_WALLPAPER, READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, (name=android.permission.READ_EXTERNAL_STORAGE;maxSdkVersion=32), (name=android.permission.WRITE_EXTERNAL_STORAGE;maxSdkVersion=28)
+# Backups with the app closed (tools/android/java):
+# * FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC (Android 14+): a backup
+#   started in the app carries on when it is left or closed;
+# * RECEIVE_BOOT_COMPLETED: the scheduled backups outlive a restart;
+# * WAKE_LOCK: such a backup carries on with the screen off;
+# * POST_NOTIFICATIONS (Android 13+): its progress, and when it needs the
+#   user.  Asked for at "Back up now"; backups work without it.
+android.permissions = INTERNET, ACCESS_NETWORK_STATE, SET_WALLPAPER, READ_MEDIA_IMAGES, READ_MEDIA_VIDEO, (name=android.permission.READ_EXTERNAL_STORAGE;maxSdkVersion=32), (name=android.permission.WRITE_EXTERNAL_STORAGE;maxSdkVersion=28), FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, RECEIVE_BOOT_COMPLETED, WAKE_LOCK, POST_NOTIFICATIONS
+
+# The Java half of backing up with the app closed; see onephoto/background.py.
+# tools/android/p4a_hook.py declares its services.
+android.add_src = tools/android/java
 
 # Appear in the share sheet as "Back up to OneDrive" for pictures and videos,
 # which is how Samsung Gallery hands its pictures over.

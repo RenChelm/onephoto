@@ -38,6 +38,15 @@ app_id.DEFAULT_CLIENT_ID = "00000000-1111-2222-3333-444444444444"
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "preview"
 CHILDREN, SOURCES = fakedrive.build_sample()
+# A video among the pictures, newest so that it shows first.
+CHILDREN["Pictures"].append({
+    "id": "clip1", "name": "VID_20241214_101500.mp4", "size": 48_300_000,
+    "file": {"mimeType": "video/mp4"},
+    "video": {"width": 1920, "height": 1080, "duration": 83000},
+    "photo": {"takenDateTime": "2024-12-14T10:15:00Z"},
+    "parentReference": {"path": "/drive/root:/Pictures"}})
+if "img001" in SOURCES:
+    SOURCES["clip1"] = SOURCES["img001"]
 
 
 class PreviewApp(app_main.OnePhotoApp):
@@ -251,6 +260,59 @@ def main():
         pump(0.6)
         shot("12-photo-menu")
         close_sheets()
+
+        files = app.files
+        source = dict(app.browser.current)
+        media = list(app.browser._images)
+        photo = next(i for i in media if i.is_image)
+        video = next(i for i in media if i.is_video)
+        app.browser.item_menu(photo)
+        pump(0.6)
+        shot("14-file-menu")
+        close_sheets()
+        app.browser.start_selection(video)
+        app.browser.toggle_selected(photo)
+        app.browser.toggle_selected(app.browser._entries_src[0][0])
+        pump(0.6)
+        shot("15-selection")
+        app.browser.cancel_selection()
+        dialog = files.details(video)
+        pump(0.8)
+        shot("16-details")
+        dialog.dismiss(animation=False)
+        pump(0.3)
+        dialog = files.ask_delete([app.browser._entries_src[0][0]], source)
+        pump(0.5)
+        shot("17-delete")
+        dialog.dismiss(animation=False)
+        pump(0.3)
+        dialog = files.ask_rename(photo, source)
+        pump(0.5)
+        shot("18-rename")
+        dialog.dismiss(animation=False)
+        pump(0.3)
+        app.open_viewer(media, media.index(video))
+        pump(1.5)
+        shot("19-video")
+        app.viewer.pager.load(media, media.index(photo))
+        pump(1.5)
+        pane = app.viewer.pager.panes[1]
+        pane.zoom_about((pane.center_x + 60, pane.center_y + 40),
+                        (pane.center_x + 60, pane.center_y + 40), 2.4)
+        pump(0.6)
+        shot("20-zoomed")
+        app.close_viewer()
+        pump(0.4)
+        app.browser.set_mode("folders")
+        pump(1.0)
+        shot("21-list-with-video")
+        app.browser.set_mode("photos")
+        pump(0.4)
+        files.choose_move([photo], source)
+        pump(1.2)
+        shot("22-move-to")
+        app.close_picker()
+        pump(0.5)
 
         app.login.start_upgrade()
         app.manager.current = "login"

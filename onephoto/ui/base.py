@@ -10,9 +10,9 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.modalview import ModalView
 from kivy.uix.screenmanager import Screen
-from kivy.uix.scrollview import ScrollView
 
 from .. import theme as T
+from .scrolling import scroll_view
 from .widgets import Body, Icon
 
 
@@ -74,6 +74,7 @@ class BottomSheet(ModalView):
         super().__init__(**kwargs)
         body = BoxLayout(orientation="vertical", padding=(0, dp(10), 0, dp(18)))
         header = Body(text=title, color=T.TEXT_DIM, font_size=T.FONT_SM,
+                      shorten=True, shorten_from="left", max_lines=1,
                       size_hint_y=None, height=dp(34),
                       padding=(dp(18), 0))
         body.add_widget(header)
@@ -88,7 +89,7 @@ class BottomSheet(ModalView):
         full = dp(44) + rows.height + dp(18)
         limit = Window.height * self.MAX_FRACTION
         if full > limit:
-            scroller = ScrollView(do_scroll_x=False)
+            scroller = scroll_view()
             scroller.add_widget(rows)
             body.add_widget(scroller)
             self.height = limit

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 renchelm
-"""Full-screen picture viewer.
+"""Full-screen viewer of pictures and videos.
 
 Photo libraries can hold thousands of items, so instead of a Carousel with
 one slide per picture this pages through three reusable panes.  Each pane
@@ -13,29 +13,33 @@ pictures with the one on screen *last*, and the two pictures beyond the
 neighbours are requested before any of them: the current picture always
 wins, and the next swipes are usually already on disk.
 
+Two fingers zoom (as does a double tap) and one then moves the picture
+about.  A video shows its frame with a play button, and plays in the app's
+own player.
+
 The bar along the bottom carries what a gallery offers for one picture:
-share, open or edit it in another app, download it and set it as the
-wallpaper.
+share, edit, download, delete, and under More the rest -- open in another
+app, wallpaper, rename, move, copy and its details.
 """
 
+import math
 import time
 
 from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.graphics import Color, Rectangle
-from kivy.graphics.transformation import Matrix
 from kivy.metrics import dp
 from kivy.properties import NumericProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image
-from kivy.uix.scatter import Scatter
 
 from .. import perf
 from .. import theme as T
 from ..cache import load_texture
-from .base import Page
-from .widgets import Body, Icon, IconButton, LabeledIconButton
+from .base import BottomSheet, Page
+from .touches import cancelled
+from .widgets import Badge, Body, Icon, IconButton, LabeledIconButton
 
 FULL_THUMB = "c1600x1600"
 GRID_THUMB = "c400x400_Crop"
@@ -49,42 +53,54 @@ SWIPE_FRACTION = 0.12
 FLING_SPEED = dp(250)
 FLING_WINDOW = 0.1
 FLING_MIN = dp(20)
-ZOOM_LEVEL = 2.6
+ZOOM_LEVEL = 2.6             # a double tap's
+MAX_ZOOM = 8.0
+ZOOM_SETTLE = 1.05           # let go below this and it is not zoomed
+# Zoomed in past SHARP_FROM a sharper render is fetched.
+SHARP_THUMB = "c3200x3200"
+SHARP_FROM = 1.8
+PLAY_SIZE = dp(76)
 PREFETCH_AHEAD = 2           # pictures beyond the visible neighbours
 
 
 class PhotoPane(FloatLayout):
-    """One picture, with double-tap zoom."""
+    """One picture or video frame, zoomed by ``scale`` and moved by ``pan``.
+
+    ``pan`` is how far the picture's middle is from the pane's.  The pager
+    feeds it the fingers; the pane only does the arithmetic.
+    """
 
     def __init__(self, app, **kwargs):
         super().__init__(**kwargs)
         self.app = app
         self.item = None
         self._key = None
-        self.zoomed = False
-        self.scatter = Scatter(do_rotation=False, do_translation=False,
-                               do_scale=False, scale_min=1.0, scale_max=6.0,
-                               auto_bring_to_front=False,
-                               size_hint=(None, None))
+        self._sharp = ""             # "", "asked" or "here"
+        self._shown_at = 0.0
+        self.scale = 1.0
+        self.pan = (0.0, 0.0)
         # Kivy paints an Image that has no texture as a solid rectangle in
         # its colour -- white -- so the image stays hidden until a picture
         # has actually landed, and the black page shows through instead.
-        self.image = Image(fit_mode="contain", size_hint=(1, 1), opacity=0)
+        self.image = Image(fit_mode="contain", size_hint=(None, None),
+                           opacity=0)
         self.image.bind(texture=self._sync_visibility)
-        self.scatter.add_widget(self.image)
-        self.add_widget(self.scatter)
+        self.add_widget(self.image)
         self.spinner = Icon(icon="image", color=T.TEXT_FAINT,
                             size_hint=(None, None), size=(dp(40), dp(40)),
                             pos_hint={"center_x": 0.5, "center_y": 0.5},
                             icon_scale=1.0)
         self.add_widget(self.spinner)
+        self.play = Badge(icon="play", icon_scale=0.5, opacity=0,
+                          size=(PLAY_SIZE, PLAY_SIZE),
+                          pos_hint={"center_x": 0.5, "center_y": 0.5})
+        self.add_widget(self.play)
         self.bind(size=self._fit, pos=self._fit)
 
     def _fit(self, *_args):
-        self.scatter.size = self.size
-        self.scatter.pos = self.pos
-        self.image.pos = (0, 0)      # children of a Scatter use local coords
-        self.image.size = self.size
+        self.image.size = (self.width * self.scale, self.height * self.scale)
+        self.image.center = (self.center_x + self.pan[0],
+                             self.center_y + self.pan[1])
 
     def _sync_visibility(self, _image, texture):
         self.image.opacity = 1 if texture is not None else 0
@@ -92,6 +108,7 @@ class PhotoPane(FloatLayout):
     # -- content -----------------------------------------------------------
     def show(self, item):
         self.reset_zoom()
+        self.play.opacity = 1 if item is not None and item.is_video else 0
         if item is not None and self.item is not None and \
                 item.id == self.item.id and self.image.texture is not None:
             # After a swipe the panes are rebound, and the one now in the
@@ -107,9 +124,11 @@ class PhotoPane(FloatLayout):
             self._key = None
             return
         self._key = item.id
+        self._sharp = ""
         self._shown_at = time.time()
         self.image.texture = None
-        self.spinner.opacity = 1
+        # A video waiting for its frame shows just the play button.
+        self.spinner.opacity = 0 if item.is_video else 1
         # A thumbnail already here stands in until the full render lands:
         # the grid's if there is one, else the list's.
         cache = self.app.images
@@ -127,16 +146,24 @@ class PhotoPane(FloatLayout):
     def _on_file(self, key, path):
         if self.item is None or not key.startswith(self.item.id):
             return
+        sharp = key.endswith(SHARP_THUMB)
         if not path:
-            self.spinner.opacity = 0 if self.image.texture else 1
+            if not sharp:
+                waiting = not self.image.texture and not self.item.is_video
+                self.spinner.opacity = 1 if waiting else 0
             return
         item_id = self.item.id
-        load_texture(path, lambda tex: self._apply(item_id, tex, final=True),
+        load_texture(path, lambda tex: self._apply(item_id, tex, final=True,
+                                                   sharp=sharp),
                      big=True)
 
-    def _apply(self, item_id, texture, final):
+    def _apply(self, item_id, texture, final, sharp=False):
         if self.item is None or self.item.id != item_id or texture is None:
             return
+        if sharp:
+            self._sharp = "here"
+        elif self._sharp == "here":
+            return                       # zoomed, with a sharper one already
         if not final and self.image.texture is not None:
             return                       # a sharper render already landed
         self.image.texture = texture
@@ -145,33 +172,71 @@ class PhotoPane(FloatLayout):
                         (time.time() - self._shown_at) * 1000)
 
     # -- zoom --------------------------------------------------------------
+    @property
+    def zoomed(self):
+        return self.scale > 1.0
+
+    @property
+    def zoomable(self):
+        return self.item is not None and not self.item.is_video
+
     def reset_zoom(self):
-        self.zoomed = False
-        self.scatter.do_translation = False
-        self.scatter.do_scale = False
-        self.scatter.transform = Matrix()
+        self.scale, self.pan = 1.0, (0.0, 0.0)
         self._fit()
 
     def toggle_zoom(self, touch_pos):
         if self.zoomed:
             self.reset_zoom()
-            return
-        self.zoomed = True
-        self.scatter.do_translation = True
-        self.scatter.do_scale = True
-        self.scatter.apply_transform(
-            Matrix().scale(ZOOM_LEVEL, ZOOM_LEVEL, 1),
-            anchor=self.scatter.to_local(*touch_pos))
+        elif self.zoomable:
+            self.zoom_about(touch_pos, touch_pos, ZOOM_LEVEL)
 
-    def on_touch_down(self, touch):
-        if not self.collide_point(*touch.pos):
-            return False
-        if touch.is_double_tap:
-            self.toggle_zoom(touch.pos)
-            return True
-        if self.zoomed:
-            return super().on_touch_down(touch)
-        return False
+    def zoom_about(self, before, after, factor):
+        """Zoom by ``factor`` with the picture's point that was under
+        ``before`` ending up under ``after``: a pinch's two middles."""
+        scale = max(1.0, min(MAX_ZOOM, self.scale * factor))
+        factor = scale / self.scale
+        pan = []
+        for axis, middle in enumerate((self.center_x, self.center_y)):
+            offset = before[axis] - middle - self.pan[axis]
+            pan.append(after[axis] - middle - offset * factor)
+        self.scale = scale
+        self.pan = self._clamped(pan)
+        self._fit()
+        if scale >= SHARP_FROM:
+            self._sharpen()
+
+    def drag(self, dx, dy):
+        self.pan = self._clamped((self.pan[0] + dx, self.pan[1] + dy))
+        self._fit()
+
+    def _clamped(self, pan):
+        """``pan`` kept to where the picture still covers what it can."""
+        if self.scale <= 1.0:
+            return (0.0, 0.0)
+        width, height = self.width, self.height
+        texture = self.image.texture
+        if texture is not None and texture.width and texture.height:
+            fit = min(width / float(texture.width),
+                      height / float(texture.height))
+            width, height = texture.width * fit, texture.height * fit
+        room = (max(0.0, (width * self.scale - self.width) / 2.0),
+                max(0.0, (height * self.scale - self.height) / 2.0))
+        return tuple(max(-most, min(most, value))
+                     for most, value in zip(room, pan))
+
+    def _sharpen(self):
+        if self._sharp or not self.zoomable:
+            return
+        self._sharp = "asked"
+        self.app.full_images.request(
+            "%s:%s" % (self.item.id, SHARP_THUMB),
+            self.app.graph.thumb_url(self.item.id, SHARP_THUMB),
+            self._on_file)
+
+    def reload_picture(self):
+        item, self.item = self.item, None
+        self.image.texture = None
+        self.show(item)
 
 
 class Pager(FloatLayout):
@@ -179,13 +244,17 @@ class Pager(FloatLayout):
 
     offset = NumericProperty(0.0)
 
-    def __init__(self, app, on_change=None, on_tap=None, **kwargs):
+    def __init__(self, app, on_change=None, on_tap=None, on_play=None,
+                 **kwargs):
         super().__init__(**kwargs)
         self.app = app
         self.items = []
         self.index = 0
         self.on_change = on_change
         self.on_tap = on_tap
+        self.on_play = on_play
+        self._fingers = {}           # touch -> where it last was
+        self._no_tap = False         # a pinch, or a touch taken away
         self.panes = [PhotoPane(app) for _ in range(3)]
         for pane in self.panes:
             self.add_widget(pane)
@@ -197,9 +266,28 @@ class Pager(FloatLayout):
 
     # -- data --------------------------------------------------------------
     def load(self, items, index):
-        self.items = items
+        self.items = list(items)
         self.index = max(0, min(index, len(items) - 1))
         self.offset = 0
+        self._fingers.clear()
+        self._touch_start = None
+        self._bind_panes()
+
+    def remove(self, ids):
+        """These are gone from the folder; False when nothing is left."""
+        before = sum(1 for item in self.items[:self.index]
+                     if item.id in ids)
+        self.items = [item for item in self.items if item.id not in ids]
+        if not self.items:
+            return False
+        self.index = min(self.index - before, len(self.items) - 1)
+        self.offset = 0
+        self._bind_panes()
+        return True
+
+    def replace(self, items):
+        new = {item.id: item for item in items}
+        self.items = [new.get(item.id, item) for item in self.items]
         self._bind_panes()
 
     def _item(self, index):
@@ -267,6 +355,9 @@ class Pager(FloatLayout):
         anim.start(self)
 
     # -- touch -------------------------------------------------------------
+    # One finger swipes between pictures, or moves a zoomed one about; two
+    # zoom.  Once two have touched, what is left of them is never a swipe
+    # or a tap.
     @property
     def _centre(self):
         return self.panes[1]
@@ -274,24 +365,57 @@ class Pager(FloatLayout):
     def on_touch_down(self, touch):
         if not self.collide_point(*touch.pos):
             return False
-        if self._centre.dispatch("on_touch_down", touch):
-            return True
         if self._animating:
             return True
-        self._touch_start = touch.pos
-        self._moved = 0.0
-        self._trail = [(time.time(), touch.x)]
+        centre = self._centre
+        if not self._fingers:
+            if touch.is_double_tap and centre.zoomable:
+                centre.toggle_zoom(touch.pos)
+                return True
+            self._touch_start = touch.pos
+            self._moved = 0.0
+            self._no_tap = False
+            self._trail = [(time.time(), touch.x)]
+        elif len(self._fingers) >= 2:
+            return True                  # a third finger adds nothing
+        else:
+            self._no_tap = True
+            self.offset = 0
+        self._fingers[touch] = touch.pos
         touch.grab(self)
         return True
 
     def on_touch_move(self, touch):
         if touch.grab_current is not self:
             return super().on_touch_move(touch)
+        if touch not in self._fingers:
+            return True
+        if cancelled(touch):
+            self._no_tap = True          # Android took it: where it went
+            return True                  # says nothing
+        was = self._fingers[touch]
+        self._fingers[touch] = touch.pos
+        centre = self._centre
+        if len(self._fingers) == 2:
+            other = next(pos for finger, pos in self._fingers.items()
+                         if finger is not touch)
+            if centre.zoomable:
+                apart = _distance(was, other)
+                factor = (_distance(touch.pos, other) / apart
+                          if apart > 1 else 1.0)
+                centre.zoom_about(_middle(was, other),
+                                  _middle(touch.pos, other), factor)
+            return True
         if self._touch_start is None:
             return True
         dx = touch.x - self._touch_start[0]
         self._moved = max(self._moved, abs(dx) + abs(touch.y -
                                                      self._touch_start[1]))
+        if centre.zoomed:
+            centre.drag(touch.x - was[0], touch.y - was[1])
+            return True
+        if self._no_tap:
+            return True
         now = time.time()
         self._trail.append((now, touch.x))
         while len(self._trail) > 2 and \
@@ -308,15 +432,32 @@ class Pager(FloatLayout):
         if touch.grab_current is not self:
             return super().on_touch_up(touch)
         touch.ungrab(self)
-        if self._touch_start is None:
+        if self._fingers.pop(touch, None) is None:
             return True
-        dx = touch.x - self._touch_start[0]
-        self._touch_start = None
+        if cancelled(touch):
+            self._no_tap = True
+        if self._fingers or self._touch_start is None:
+            return True
+        start, self._touch_start = self._touch_start, None
+        centre = self._centre
+        if centre.zoomed and centre.scale < ZOOM_SETTLE:
+            centre.reset_zoom()
+        if self._no_tap:
+            if self.offset:
+                self._settle()
+            return True
         if self._moved < dp(10):
             self.offset = 0
-            if self.on_tap:
+            if centre.item is not None and centre.item.is_video and \
+                    _distance(start, centre.center) <= PLAY_SIZE * 0.7:
+                if self.on_play:
+                    self.on_play(centre.item)
+            elif self.on_tap:
                 self.on_tap()
             return True
+        if centre.zoomed:
+            return True
+        dx = touch.x - start[0]
         self._trail.append((time.time(), touch.x))
         step = swipe_step(dx, self._speed(), self.width)
         if step:
@@ -332,6 +473,14 @@ class Pager(FloatLayout):
             return 0.0
         (t0, x0), (t1, x1) = trail[0], trail[-1]
         return (x1 - x0) / (t1 - t0) if t1 > t0 else 0.0
+
+
+def _distance(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _middle(a, b):
+    return ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
 
 
 def swipe_step(dx, speed, width):
@@ -353,13 +502,14 @@ class ViewerScreen(Page):
         super().__init__(name="viewer", **kwargs)
         self.app = app
         self._chrome_visible = True
+        self.source = None           # the folder these items are in
         with self.canvas.before:
             Color(0, 0, 0, 1)
             self._black = Rectangle(pos=self.pos, size=self.size)
         self.bind(pos=self._sync_black, size=self._sync_black)
 
         self.pager = Pager(app, on_change=self._on_change,
-                           on_tap=self.toggle_chrome)
+                           on_tap=self.toggle_chrome, on_play=self._play)
         self.add_widget(self.pager)
 
         self.chrome = BoxLayout(size_hint=(1, None), height=dp(56),
@@ -392,10 +542,10 @@ class ViewerScreen(Page):
                               size=self._sync_actions)
         for icon, label, handler in (
                 ("share", "Share", self._share),
-                ("open", "Open in", self._open_with),
                 ("edit", "Edit", self._edit),
                 ("download", "Download", self._download),
-                ("wallpaper", "Wallpaper", self._wallpaper)):
+                ("trash", "Delete", self._delete),
+                ("dots", "More", self._more)):
             button = LabeledIconButton(icon=icon, text=label)
             button.bind(on_release=lambda _b, h=handler: h())
             self.actions_bar.add_widget(button)
@@ -414,6 +564,7 @@ class ViewerScreen(Page):
         self._actions_bg.size = self.actions_bar.size
 
     def load(self, items, index):
+        self.source = dict(self.app.browser.current)
         self._chrome_visible = True
         for bar in (self.chrome, self.actions_bar):
             Animation.cancel_all(bar)
@@ -433,10 +584,6 @@ class ViewerScreen(Page):
         if self.current_item is not None:
             self.app.actions.share(self.current_item)
 
-    def _open_with(self):
-        if self.current_item is not None:
-            self.app.actions.open_with(self.current_item)
-
     def _edit(self):
         if self.current_item is not None:
             self.app.actions.edit(self.current_item)
@@ -445,9 +592,37 @@ class ViewerScreen(Page):
         if self.current_item is not None:
             self.app.actions.save([self.current_item])
 
-    def _wallpaper(self):
+    def _play(self, item):
+        self.app.actions.play(item)
+
+    def _delete(self):
         if self.current_item is not None:
-            self.app.actions.wallpaper_menu(self.current_item)
+            self.app.files.ask_delete([self.current_item], self.source)
+
+    def more_entries(self, item):
+        actions = self.app.actions
+        entries = [("open", "Open in another app",
+                    lambda: actions.open_with(item))]
+        if item.is_image:
+            entries.append(("wallpaper", "Set as wallpaper",
+                            lambda: actions.wallpaper_menu(item)))
+        manage = self.app.files.entries([item], self.source)
+        return entries + manage[:-1]     # Delete is on the bar
+
+    def _more(self):
+        item = self.current_item
+        if item is not None:
+            BottomSheet(item.name, self.more_entries(item)).open()
+
+    def files_changed(self, removed, replaced):
+        pager = self.pager
+        changed = {item.id for item in replaced}
+        if any(item.id in changed for item in pager.items):
+            pager.replace(replaced)
+        if removed and any(item.id in removed for item in pager.items):
+            if not pager.remove(set(removed)) and \
+                    self.app.manager.current == "viewer":
+                self.app.close_viewer()
 
     def _on_change(self, index, total):
         item = self.pager.items[index] if 0 <= index < total else None

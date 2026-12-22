@@ -21,22 +21,17 @@ from urllib.parse import quote, unquote
 
 import requests
 
-from . import perf
+from . import media, perf
 from .auth import AuthError
-from .sorting import natural_key
+from .sorting import item_date, natural_key, pick_cover
 
 GRAPH = "https://graph.microsoft.com/v1.0"
 ROOT_ID = "root"
 
-IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".heic", ".heif",
-    ".tif", ".tiff", ".jfif", ".dng", ".cr2", ".nef", ".arw", ".raf",
-}
-
 # Fields needed to render a row or a tile.  Keeping the projection tight
 # matters: photo mode lists every subfolder for its cover.
 CHILD_SELECT = ("id,name,size,folder,file,image,photo,video,"
-                "lastModifiedDateTime,parentReference")
+                "lastModifiedDateTime,fileSystemInfo,parentReference")
 # The change feed also has to say what was deleted and which item is root.
 DELTA_SELECT = CHILD_SELECT + ",deleted,root"
 
@@ -58,6 +53,9 @@ FRESH_SECONDS = 180
 # three uploads at once still hold only 30 MiB in memory.
 UPLOAD_CHUNK = 320 * 1024 * 32
 DOWNLOAD_CHUNK = 256 * 1024
+# A copy is done by OneDrive in the background: how long to follow it.
+COPY_WAIT = 10 * 60
+DOWNLOAD_URL = "@microsoft.graph.downloadUrl"
 
 
 class GraphError(Exception):
@@ -72,8 +70,8 @@ class DriveItem:
     """A single OneDrive file or folder."""
 
     __slots__ = ("id", "name", "size", "is_folder", "child_count", "mime",
-                 "modified", "taken", "parent_path", "drive_id", "_is_image",
-                 "raw")
+                 "modified", "taken", "parent_path", "drive_id",
+                 "kind", "raw")
 
     def __init__(self, raw):
         self.raw = raw                  # kept so listings can be cached
@@ -84,29 +82,32 @@ class DriveItem:
         self.is_folder = folder is not None
         self.child_count = (folder or {}).get("childCount", 0)
         self.mime = ((raw.get("file") or {}).get("mimeType") or "").lower()
-        self.modified = raw.get("lastModifiedDateTime", "")
+        # The file's own date: OneDrive's is when it was uploaded, which
+        # would put everything just backed up first under "newest".
+        self.modified = ((raw.get("fileSystemInfo") or {}).get(
+            "lastModifiedDateTime") or raw.get("lastModifiedDateTime", ""))
         # Camera time when OneDrive read it from the EXIF data; sorting by
         # date prefers it, so a picture edited later keeps its place.
         self.taken = (raw.get("photo") or {}).get("takenDateTime", "") or ""
         parent = raw.get("parentReference") or {}
         self.parent_path = _readable_path(parent.get("path", ""))
         self.drive_id = parent.get("driveId", "")
-        self._is_image = bool(raw.get("image") or raw.get("photo"))
+        self.kind = None if self.is_folder else media.kind_of(
+            self.name, self.mime,
+            raw.get("image") is not None or raw.get("photo") is not None,
+            raw.get("video") is not None)
 
     @property
     def is_image(self):
-        if self._is_image:
-            return True
-        if self.is_folder:
-            return False
-        if self.mime.startswith("image/"):
-            return True
-        dot = self.name.rfind(".")
-        return dot != -1 and self.name[dot:].lower() in IMAGE_EXTENSIONS
+        return self.kind == media.IMAGE
 
     @property
     def is_video(self):
-        return self.mime.startswith("video/")
+        return self.kind == media.VIDEO
+
+    @property
+    def is_media(self):
+        return self.kind is not None
 
     @property
     def content_type(self):
@@ -116,6 +117,8 @@ class DriveItem:
         guessed, _enc = mimetypes.guess_type(self.name)
         if guessed:
             return guessed
+        if self.is_video:
+            return "video/mp4"
         return "image/jpeg" if self.is_image else "application/octet-stream"
 
     @property
@@ -129,25 +132,29 @@ class DriveItem:
 
 
 class Tally:
-    """Pictures in one folder and everything below it.
+    """Pictures and videos in one folder and everything below it.
 
-    ``total`` counts the folder's own pictures and those of every subfolder
-    at any depth; ``direct`` only its own.  ``done`` is False while part of
-    the tree is still uncounted (or could not be read), so ``total`` is a
-    lower bound until then.  ``cover_id`` is the folder's first picture, or
-    failing that one from the shallowest subfolder that has any.
+    ``total`` counts the folder's own and those of every subfolder at any
+    depth, ``videos`` how many of those are videos; ``direct`` only the
+    folder's own.  ``done`` is False while part of the tree is still
+    uncounted (or could not be read), so ``total`` is a lower bound until
+    then.  ``cover_id`` is the folder's newest picture, or failing that one
+    from the shallowest subfolder that has any.
     """
 
-    __slots__ = ("cover_id", "direct", "total", "done")
+    __slots__ = ("cover_id", "direct", "total", "videos", "done")
 
-    def __init__(self, cover_id=None, direct=0, total=0, done=False):
+    def __init__(self, cover_id=None, direct=0, total=0, done=False,
+                 videos=0):
         self.cover_id = cover_id
         self.direct = direct
         self.total = total
+        self.videos = videos
         self.done = done
 
     def copy(self):
-        return Tally(self.cover_id, self.direct, self.total, self.done)
+        return Tally(self.cover_id, self.direct, self.total, self.done,
+                     self.videos)
 
     def __repr__(self):
         return "<Tally %d%s>" % (self.total, "" if self.done else "+")
@@ -178,6 +185,9 @@ class GraphClient:
     def _request(self, method, url, **kwargs):
         """One Graph call, with token refresh, throttling and retries."""
         kwargs.setdefault("timeout", 45)
+        # For what must not be done twice: a request whose answer was lost
+        # may well have been carried out.
+        once = kwargs.pop("once", False)
         extra = dict(kwargs.pop("headers", None) or {})
         last_error = None
         for attempt in range(4):
@@ -193,6 +203,8 @@ class GraphClient:
                 perf.log.request(perf.request_kind(url),
                                  time.time() - started)
                 last_error = GraphError("Network error: %s" % exc)
+                if once:
+                    raise last_error
                 time.sleep(0.6 * (attempt + 1))
                 continue
             perf.log.request(perf.request_kind(url), time.time() - started,
@@ -261,7 +273,11 @@ class GraphClient:
             if cached is not None:
                 return cached
         items, complete = self._fetch_children(item_id, select, cancel)
-        if complete and self.listings is not None and select == CHILD_SELECT:
+        if not complete:
+            # Never half a listing passed off as the folder: that is how a
+            # count cut short by opening a folder was saved as final, as 0.
+            raise Cancelled()
+        if self.listings is not None and select == CHILD_SELECT:
             self.listings.put("children", key, [item.raw for item in items])
             self._listed_at[key] = time.time()
         return items
@@ -325,15 +341,16 @@ class GraphClient:
         """Children split into (folders, files), each naturally sorted."""
         return _split(self.list_children(item_id, cancel=cancel))
 
-    def list_images(self, item_id, cancel=None):
-        """Only the pictures sitting directly inside this folder."""
+    def list_media(self, item_id, cancel=None):
+        """The pictures and videos sitting directly inside this folder."""
         children = self.list_children(item_id, cancel=cancel)
-        return sorted((c for c in children if c.is_image), key=_sort_key)
+        return sorted((c for c in children if c.is_media), key=_sort_key)
 
     def tally_folders(self, folders, cancel=None, on_progress=None,
                       cached_only=False, limit=TALLY_LIMIT,
                       max_age=FRESH_SECONDS):
-        """Count the pictures in each of ``folders``, subfolders included.
+        """Count the pictures and videos in each of ``folders``, subfolders
+        included.
 
         Returns ``{folder id: Tally}``.  The trees are listed breadth-first,
         one level of all of them at a time on the shared pool, and each
@@ -397,13 +414,15 @@ class GraphClient:
                 if children is None:
                     pending[top] += 1          # unread: this tree stays open
                     continue
-                photos = sorted((c for c in children if c.is_image),
-                                key=_sort_key)
-                tally.total += len(photos)
+                found = [c for c in children if c.is_media]
+                tally.total += len(found)
+                tally.videos += sum(1 for c in found if c.is_video)
                 if fid == top:
-                    tally.direct = len(photos)
-                if photos and tally.cover_id is None:
-                    tally.cover_id = photos[0].id
+                    tally.direct = len(found)
+                if found and tally.cover_id is None:
+                    tally.cover_id = pick_cover(
+                        found, lambda c: c.is_image, item_date,
+                        lambda c: c.name).id
                 for sub in sorted((c for c in children if c.is_folder),
                                   key=_sort_key):
                     if sub.child_count:
@@ -421,7 +440,8 @@ class GraphClient:
             for folder_id, tally in tallies.items():
                 if tally.done:
                     self.listings.put("tally", folder_id, [
-                        tally.cover_id, tally.direct, tally.total])
+                        tally.cover_id, tally.direct, tally.total,
+                        tally.videos])
         tallies.update(known)
         return tallies
 
@@ -439,8 +459,11 @@ class GraphClient:
             return found
         for folder in folders:
             saved = self.listings.get("tally", folder.id)
-            if isinstance(saved, list) and len(saved) == 3:
-                found[folder.id] = Tally(saved[0], saved[1], saved[2], True)
+            # Three values is how versions that could save an interrupted
+            # count as a final one wrote them: not to be believed.
+            if isinstance(saved, list) and len(saved) == 4:
+                found[folder.id] = Tally(saved[0], saved[1], saved[2], True,
+                                         saved[3])
         return found
 
     # -- cached copies ----------------------------------------------------
@@ -463,11 +486,121 @@ class GraphClient:
         children = self.cached_children(item_id)
         return None if children is None else _split(children)
 
-    def cached_images(self, item_id):
+    def cached_media(self, item_id):
         children = self.cached_children(item_id)
         if children is None:
             return None
-        return sorted((c for c in children if c.is_image), key=_sort_key)
+        return sorted((c for c in children if c.is_media), key=_sort_key)
+
+    # -- changing the drive -----------------------------------------------
+    # One request each; nothing here replaces or permanently deletes a file.
+    def real_id(self, item_id):
+        """The drive's root by its own id, which moves and copies need."""
+        if item_id and item_id != ROOT_ID:
+            return item_id
+        index = self.index
+        if index is not None and index.root_id:
+            return index.root_id
+        return self.get_item(ROOT_ID).id
+
+    def create_folder(self, parent_id, name):
+        return DriveItem(self._request(
+            "POST", self.item_url(parent_id) + "/children", once=True,
+            json={"name": name, "folder": {},
+                  "@microsoft.graph.conflictBehavior": "fail"}).json())
+
+    def rename(self, item_id, name):
+        return DriveItem(self._request(
+            "PATCH", self.item_url(_not_root(item_id)),
+            json={"name": name}).json())
+
+    def move(self, item_id, dest_id):
+        return DriveItem(self._request(
+            "PATCH", self.item_url(_not_root(item_id)),
+            json={"parentReference": {"id": self.real_id(dest_id)}}).json())
+
+    def delete(self, item_id):
+        """Into OneDrive's recycle bin; already gone counts as done."""
+        try:
+            self._request("DELETE", self.item_url(_not_root(item_id)))
+        except GraphError as exc:
+            if getattr(exc, "status", None) != 404:
+                raise
+
+    def copy(self, item_id, dest_id, name):
+        """Copy as ``name`` and wait for OneDrive to have done it."""
+        resp = self._request(
+            "POST", self.item_url(_not_root(item_id)) + "/copy", once=True,
+            json={"parentReference": {"id": self.real_id(dest_id)},
+                  "name": name})
+        monitor = resp.headers.get("Location")
+        deadline = time.time() + COPY_WAIT
+        pause = 0.3
+        while monitor and time.time() < deadline:
+            try:
+                # Pre-authenticated, so without the token; when it is done
+                # it may redirect to the new item, which would need one.
+                state = self.upload_http.get(monitor, timeout=30,
+                                             allow_redirects=False)
+            except requests.RequestException as exc:
+                raise GraphError("Lost track of the copy: %s" % exc)
+            if 300 <= state.status_code < 400:
+                return
+            try:
+                status = state.json().get("status")
+            except ValueError:
+                status = None
+            if status == "completed":
+                return
+            if status in ("failed", "deleteFailed", "cancelled") or \
+                    state.status_code >= 400:
+                raise GraphError("OneDrive could not copy it.")
+            time.sleep(pause)
+            pause = min(pause * 1.5, 3.0)
+        if monitor:
+            raise GraphError("OneDrive is still copying it.")
+
+    def note_changes(self, added=(), removed=()):
+        """Reflect this app's own changes at once, before any sync says so.
+
+        ``added`` are (parent id, DriveItem), ``removed`` (parent id, item
+        id); a move or a rename is one of each.
+        """
+        gone = {}
+        for parent, item_id in removed:
+            gone.setdefault(parent or ROOT_ID, set()).add(item_id)
+        new = {}
+        for parent, item in added:
+            new.setdefault(parent or ROOT_ID, []).append(item)
+        if self.listings is not None:
+            for parent in set(gone) | set(new):
+                raws = self.listings.get("children", parent)
+                if raws is None:
+                    continue
+                out = gone.get(parent, set()) | {
+                    item.id for item in new.get(parent, ())}
+                self.listings.put("children", parent, [
+                    raw for raw in raws if raw.get("id") not in out] + [
+                    item.raw for item in new.get(parent, ())])
+        self._listed_at.clear()          # counts above them all changed
+        index = self.index
+        if index is not None and index.ready:
+            kept = {item.id for _parent, item in added}
+            index.apply_local(
+                [dict(item.raw, parentReference=dict(
+                    item.raw.get("parentReference") or {},
+                    id=index.resolve(parent)))
+                 for parent, item in added] +
+                [{"id": item_id, "deleted": {}}
+                 for _parent, item_id in removed if item_id not in kept])
+
+    def stream_url(self, item_id):
+        """An address a video player can stream from, good for about an
+        hour and needing no token."""
+        url = self._get_json(self.item_url(item_id)).get(DOWNLOAD_URL)
+        if not url:
+            raise GraphError("OneDrive gave no address to play it from.")
+        return url
 
     # -- binaries ---------------------------------------------------------
     @staticmethod
@@ -563,7 +696,7 @@ class GraphClient:
             raise
 
     def upload(self, fileobj, size, path, modified=None, conflict="rename",
-               progress=None, cancel=None):
+               progress=None, cancel=None, resume=None, on_resume=None):
         """Upload ``size`` bytes from ``fileobj`` to the drive ``path``.
 
         Uses an upload session whatever the size: it is the only upload
@@ -574,20 +707,39 @@ class GraphClient:
         ``progress(sent, size)`` is called as the bytes go out -- every few
         kilobytes, not just once per piece, since a photo is usually a
         single piece -- from the uploading thread.
+
+        ``resume`` (get(), put(url), forget()) remembers the session, so an
+        upload cut short -- cancelled, offline, the process killed -- goes
+        on from the last piece OneDrive has.  ``on_resume(offset)`` says
+        where that is.
         """
         if size <= 0:
             raise GraphError("Empty files are not uploaded.")
         item = {"@microsoft.graph.conflictBehavior": conflict}
         if modified:
             item["fileSystemInfo"] = {"lastModifiedDateTime": modified}
-        session = self._request(
-            "POST", self.path_url(path) + "/createUploadSession",
-            json={"item": item}).json()
-        upload_url = session.get("uploadUrl")
+        upload_url, offset = None, 0
+        saved = resume.get() if resume else None
+        if saved:
+            offset = self._uploaded_so_far(saved, size)
+            if offset is None:
+                resume.forget()
+                offset = 0
+            else:
+                upload_url = saved
+                _skip(fileobj, offset)
+                if on_resume and offset:
+                    on_resume(offset)
         if not upload_url:
-            raise GraphError("OneDrive did not open an upload session.")
+            session = self._request(
+                "POST", self.path_url(path) + "/createUploadSession",
+                json={"item": item}).json()
+            upload_url = session.get("uploadUrl")
+            if not upload_url:
+                raise GraphError("OneDrive did not open an upload session.")
+            if resume:
+                resume.put(upload_url)
 
-        offset = 0
         try:
             while offset < size:
                 if cancel is not None and cancel.is_set():
@@ -600,28 +752,51 @@ class GraphClient:
                 if progress:
                     sent = (lambda n, base=offset: progress(base + n, size))
                 resp = self._put_chunk(upload_url, chunk, offset, end, size,
-                                       sent)
+                                       sent, cancel)
                 offset = end + 1
                 if progress:
                     progress(offset, size)
                 if resp.status_code in (200, 201):
+                    if resume:
+                        resume.forget()
                     return DriveItem(resp.json())
             raise GraphError("OneDrive did not confirm the upload.")
-        except BaseException:
+        except BaseException as exc:
+            if resume:
+                if not getattr(exc, "status", None):
+                    raise              # kept, to go on from here next time
+                resume.forget()        # refused: start afresh next time
             try:                       # free the half-written session
                 self.upload_http.delete(upload_url, timeout=15)
             except Exception:          # noqa: BLE001
                 pass
             raise
 
-    def _put_chunk(self, url, chunk, start, end, total, sent=None):
+    def _uploaded_so_far(self, url, size):
+        """Bytes a saved session holds, or None if it is no longer usable."""
+        try:
+            resp = self.upload_http.get(url, timeout=30)
+        except requests.RequestException as exc:
+            raise GraphError("Network error: %s" % exc)
+        if resp.status_code == 429 or resp.status_code >= 500:
+            raise GraphError("OneDrive is busy (HTTP %d)." % resp.status_code)
+        if resp.status_code != 200:
+            return None
+        try:
+            offset = int(resp.json()["nextExpectedRanges"][0].split("-")[0])
+        except (ValueError, KeyError, IndexError):
+            return None
+        return offset if 0 <= offset < size else None
+
+    def _put_chunk(self, url, chunk, start, end, total, sent=None,
+                   cancel=None):
         headers = {"Content-Length": str(len(chunk)),
                    "Content-Range": "bytes %d-%d/%d" % (start, end, total)}
         last = None
         for attempt in range(4):
             started = time.time()
             # A fresh body each attempt, so a retry counts from zero again.
-            body = _ProgressBody(chunk, sent) if sent else chunk
+            body = _ProgressBody(chunk, sent, cancel) if sent else chunk
             try:
                 resp = self.upload_http.put(url, data=body, headers=headers,
                                             timeout=120)
@@ -630,12 +805,13 @@ class GraphClient:
             except requests.RequestException as exc:
                 perf.log.request("upload_chunk", time.time() - started)
                 last = GraphError("Network error: %s" % exc)
-                time.sleep(1.5 * (attempt + 1))
+                _pause(1.5 * (attempt + 1), cancel)
                 continue
             if resp.status_code in (429, 500, 502, 503, 504):
                 last = GraphError("OneDrive is busy (HTTP %d)."
                                   % resp.status_code)
-                time.sleep(min(_retry_after(resp, 2 * (attempt + 1)), 20))
+                _pause(min(_retry_after(resp, 2 * (attempt + 1)), 20),
+                       cancel)
                 continue
             if resp.status_code >= 400:
                 raise _graph_error(resp)
@@ -651,17 +827,22 @@ class _ProgressBody:
 
     requests sends a body with read() and __len__ as a stream of blocks of a
     few kilobytes, with Content-Length from len(); each read is reported.
+    Cancelling takes effect at the next read, not the next 10 MiB piece:
+    Android gives a stopped backup seconds, and Wi-Fi may be what went.
     """
 
-    def __init__(self, data, sent):
+    def __init__(self, data, sent, cancel=None):
         self._data = data
         self._sent = sent
+        self._cancel = cancel
         self._pos = 0
 
     def __len__(self):
         return len(self._data)
 
     def read(self, size=-1):
+        if self._cancel is not None and self._cancel.is_set():
+            raise Cancelled()
         if size is None or size < 0:
             size = len(self._data) - self._pos
         block = self._data[self._pos:self._pos + size]
@@ -669,6 +850,39 @@ class _ProgressBody:
         if block:
             self._sent(self._pos)
         return block
+
+
+def _pause(seconds, cancel=None):
+    """Sleep, unless cancelled meanwhile."""
+    left = seconds
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if left <= 0:
+            return
+        step = min(left, 0.25)
+        time.sleep(step)
+        left -= step
+
+
+def _skip(fileobj, count):
+    """Move past the first ``count`` bytes, by reading if it cannot seek."""
+    try:
+        fileobj.seek(count)
+        return
+    except (AttributeError, OSError):
+        pass
+    while count:
+        block = fileobj.read(min(count, 1024 * 1024))
+        if not block:
+            raise GraphError("The file got shorter while uploading.")
+        count -= len(block)
+
+
+def _not_root(item_id):
+    if not item_id or item_id == ROOT_ID:
+        raise GraphError("The top of your OneDrive cannot be changed.")
+    return item_id
 
 
 def _call(func, *args):
@@ -730,4 +944,6 @@ def _error_message(resp):
         return "That item no longer exists in OneDrive."
     if resp.status_code == 403:
         return "Access denied for this item."
+    if resp.status_code == 409:
+        return "There is already something with that name there."
     return str(message or "OneDrive returned HTTP %s" % resp.status_code)

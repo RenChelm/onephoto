@@ -37,9 +37,9 @@ import threading
 import time
 from urllib.parse import quote
 
-from . import perf
-from .graph import IMAGE_EXTENSIONS, ROOT_ID, DriveItem, GraphError, Tally
-from .sorting import natural_key
+from . import media, perf
+from .graph import ROOT_ID, DriveItem, GraphError, Tally
+from .sorting import EARLIEST_STAMP, natural_key, pick_cover
 
 # 3: rows without SQLite's hidden row id, dates as seconds since 1970.
 # 2: the same columns, dates as ISO text (converted on load).
@@ -61,7 +61,10 @@ EVERYTHING = "*"
 
 # Record fields.
 NAME, PARENT, KIND, SIZE, MODIFIED, TAKEN, MIME = range(7)
-FILE, FOLDER, IMAGE, OTHER = range(4)
+FILE, FOLDER, IMAGE, OTHER, VIDEO = range(5)
+# Saved with the index: whose dates it holds.  Without it they are when
+# each file was uploaded, and the index is rebuilt (see sync).
+DATES = "file"
 
 
 class DriveIndex:
@@ -69,8 +72,11 @@ class DriveIndex:
     # interruption does not start it over.
     SAVE_EVERY_PAGES = 25
 
-    def __init__(self, path, graph):
+    def __init__(self, path, graph, readonly=False):
         self.path = path
+        # The backup process reads the app's index and keeps what it syncs
+        # to itself: the file has one writer.
+        self.readonly = readonly
         self.graph = graph
         self._lock = threading.RLock()        # guards the tree
         self._sync_lock = threading.Lock()    # one sync at a time
@@ -97,6 +103,7 @@ class DriveIndex:
         self.delta_link = None       # set once the first sync has finished
         self.next_link = None        # where an unfinished first sync resumes
         self.synced_at = 0.0
+        self._outdated = False       # saved without DATES
         self._dirty = False
         # What the next save has to write: changed and deleted item ids,
         # and whether every saved row goes first (a rebuild).
@@ -117,6 +124,9 @@ class DriveIndex:
 
         Shared between threads; every use holds _db_lock.
         """
+        if self._db is None and self.readonly:
+            self._db = sqlite3.connect("file:%s?mode=ro" % quote(self.path),
+                                       uri=True, check_same_thread=False)
         if self._db is None:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             db = sqlite3.connect(self.path, check_same_thread=False)
@@ -153,7 +163,7 @@ class DriveIndex:
             self._loaded.wait(timeout)
 
     def _load(self):
-        if self._import_legacy():
+        if not self.readonly and self._import_legacy():
             return
         if not os.path.exists(self.path):
             return
@@ -167,7 +177,10 @@ class DriveIndex:
                 rows = db.execute(
                     "SELECT id, name, parent, kind, size, modified, taken, "
                     "mime FROM items").fetchall()
-                if version == "2":
+                if self.readonly:
+                    if version != str(FORMAT):
+                        return           # for the app to convert
+                elif version == "2":
                     # Same columns with text dates, in a table that also
                     # kept a hidden row id: rebuild it in today's layout.
                     db.execute("DROP TABLE items")
@@ -188,6 +201,7 @@ class DriveIndex:
                 record = list(row[1:])
                 self._items[row[0]] = record
                 self._children.setdefault(record[PARENT], set()).add(row[0])
+            self._outdated = meta.get("dates") != DATES and bool(rows)
             if version == "2":
                 self._upserts = set(self._items)
                 self._wipe = self._dirty = True
@@ -227,6 +241,7 @@ class DriveIndex:
                         self._children.setdefault(record[PARENT], set()).add(
                             item_id)
                 self._upserts = set(self._items)
+                self._outdated = True
                 self._wipe = True
                 self._dirty = True
             self.save()
@@ -240,6 +255,10 @@ class DriveIndex:
     def save(self, generation=None):
         """Write what changed since the last save, in one transaction."""
         with self._lock:
+            if self.readonly:
+                self._upserts, self._deletes = set(), set()
+                self._dirty = False
+                return
             if generation is not None and generation != self._generation:
                 return                   # cleared meanwhile
             wipe, upserts, deletes = self._wipe, self._upserts, self._deletes
@@ -247,7 +266,8 @@ class DriveIndex:
                     for item_id in upserts if item_id in self._items]
             meta = [("format", str(FORMAT)), ("root_id", self.root_id),
                     ("delta_link", self.delta_link),
-                    ("next_link", self.next_link)]
+                    ("next_link", self.next_link),
+                    ("dates", "" if self._outdated else DATES)]
             self._upserts, self._deletes, self._wipe = set(), set(), False
             self._dirty = False
         try:
@@ -276,6 +296,12 @@ class DriveIndex:
                 self._upserts |= upserts
                 self._deletes |= deletes
                 self._dirty = True
+
+    def close(self):
+        with self._db_lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     def flush(self):
         """Save changes not written yet (the app is closing)."""
@@ -307,11 +333,52 @@ class DriveIndex:
         Returns how many items changed.  Raises GraphError or AuthError when
         OneDrive cannot be reached; whatever was applied by then is kept.
         """
+        # Syncing into an index still loading would be wiped half way, and
+        # would never learn of what was deleted since it was saved.
+        if self.loaded:
+            self._loaded.wait()
         with self._sync_lock:
             try:
+                if self._outdated and not self.readonly:
+                    self._rebuild()
                 return self._sync()
             finally:
                 self._notify()
+
+    def _rebuild(self):
+        """Replace an outdated index, serving the old one until the new is
+        whole."""
+        if not self.ready:
+            with self._lock:             # an unfinished first sync: restart
+                self._reset()
+                self._wipe = self._dirty = True
+            return
+        generation = self._generation
+        fresh = DriveIndex(self.path, self.graph, readonly=True)
+        fresh._pull()
+        with self._lock:
+            if generation != self._generation:
+                return                   # cleared meanwhile
+            self._reset()
+            self._items, self._children = fresh._items, fresh._children
+            self.root_id = fresh.root_id
+            self.delta_link = fresh.delta_link
+            self._upserts = set(self._items)
+            self._wipe = self._dirty = True
+            self._affected.add(EVERYTHING)
+        self.save(generation)
+
+    def apply_local(self, values):
+        """Changes this app just made itself, ahead of the change feed."""
+        with self._lock:
+            self._apply(values)
+            generation = self._generation
+        self.save(generation)
+        self._notify()
+
+    def resolve(self, item_id):
+        with self._lock:
+            return self._resolve(item_id)
 
     def refresh(self, max_age=REFRESH_SECONDS, wait=True):
         """Check for changes unless that was done less than max_age ago.
@@ -588,16 +655,18 @@ class DriveIndex:
             raw["file"] = {"mimeType": record[MIME]} if record[MIME] else {}
         if kind == IMAGE:
             raw["image"] = {}
+        elif kind == VIDEO:
+            raw["video"] = {}
         if record[TAKEN]:
             raw["photo"] = {"takenDateTime": _iso(record[TAKEN])}
         return DriveItem(raw)
 
     def tally(self, folders):
-        """Picture counts and covers for folders, worked out in memory.
+        """Picture and video counts, and covers, worked out in memory.
 
-        Same rules as GraphClient.tally_folders: every picture at any depth
-        counts, and the cover is the folder's first picture or else the
-        first of the shallowest subfolder holding any.  Folders the index
+        Same rules as GraphClient.tally_folders: everything at any depth
+        counts, and the cover is the folder's newest picture or else the
+        newest of the shallowest subfolder holding any.  Folders the index
         does not know are left out of the result.
         """
         tallies = {}
@@ -621,22 +690,27 @@ class DriveIndex:
         while level:
             nxt = []
             for current in level:
-                photos, subs = [], []
+                found, subs = [], []
                 for child in self._children.get(current, ()):
                     record = self._items.get(child)
                     if record is None:
                         continue
                     if record[KIND] == FOLDER:
                         subs.append(child)
-                    elif _is_image(record):
-                        photos.append(child)
-                tally.total += len(photos)
+                        continue
+                    kind = _media(record)
+                    if kind:
+                        found.append((child, record, kind))
+                tally.total += len(found)
+                tally.videos += sum(1 for entry in found
+                                    if entry[2] == media.VIDEO)
                 if current == folder_id:
-                    tally.direct = len(photos)
-                if photos and tally.cover_id is None:
-                    tally.cover_id = min(
-                        photos, key=lambda c: natural_key(
-                            self._items[c][NAME]))
+                    tally.direct = len(found)
+                if found and tally.cover_id is None:
+                    tally.cover_id = pick_cover(
+                        found, lambda entry: entry[2] == media.IMAGE,
+                        lambda entry: _date(entry[1]),
+                        lambda entry: entry[1][NAME])[0]
                 subs.sort(key=lambda c: natural_key(self._items[c][NAME]))
                 nxt.extend(subs)
             level = nxt
@@ -646,6 +720,8 @@ class DriveIndex:
 def _record(raw, parent):
     if raw.get("folder") is not None or raw.get("root") is not None:
         kind = FOLDER
+    elif raw.get("video") is not None:
+        kind = VIDEO                     # ahead of photo: videos have both
     elif raw.get("image") is not None or raw.get("photo") is not None:
         kind = IMAGE
     elif raw.get("file") is not None:
@@ -653,7 +729,8 @@ def _record(raw, parent):
     else:
         kind = OTHER
     return [raw.get("name", ""), parent, kind, raw.get("size", 0) or 0,
-            _stamp(raw.get("lastModifiedDateTime")),
+            _stamp((raw.get("fileSystemInfo") or {}).get(
+                "lastModifiedDateTime") or raw.get("lastModifiedDateTime")),
             _stamp((raw.get("photo") or {}).get("takenDateTime")),
             ((raw.get("file") or {}).get("mimeType") or "").lower()]
 
@@ -692,18 +769,21 @@ def _iso(seconds):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
 
 
-def _is_image(record):
-    """Same test as DriveItem.is_image, on a record."""
+def _media(record):
+    """Same test as DriveItem.kind, on a record."""
     kind = record[KIND]
-    if kind == IMAGE:
-        return True
-    if kind != FILE:
-        return False
-    if record[MIME].startswith("image/"):
-        return True
-    name = record[NAME]
-    dot = name.rfind(".")
-    return dot != -1 and name[dot:].lower() in IMAGE_EXTENSIONS
+    if kind == FOLDER:
+        return None
+    # _item() leaves the MIME type out for items that are not files.
+    mime = record[MIME] if kind != OTHER else ""
+    return media.kind_of(record[NAME], mime,
+                         kind == IMAGE or bool(record[TAKEN]), kind == VIDEO)
+
+
+def _date(record):
+    """Same as sorting.item_date, on a record."""
+    taken = record[TAKEN]
+    return taken if taken >= EARLIEST_STAMP else record[MODIFIED]
 
 
 __all__ = ["DriveIndex", "REFRESH_SECONDS", "EVERYTHING"]

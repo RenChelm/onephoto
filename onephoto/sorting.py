@@ -2,6 +2,9 @@
 # Copyright (C) 2026 renchelm
 """Sort orders shared by every listing in the app.
 
+Folders have one order (A to Z unless changed) and pictures and videos
+another (newest first), in the same folder too.
+
 Names sort the way people read them rather than the way computers compare
 strings: case and accents are ignored, and runs of digits compare as
 numbers, so ``IMG_9`` comes before ``IMG_10`` and ``Été`` sits among the
@@ -55,9 +58,33 @@ def natural_key(name):
     return key, name or ""
 
 
+# Cameras with no clock set, and files with no real date, say 1904 or 1970.
+EARLIEST_DATE = "1971"
+EARLIEST_STAMP = 31536000            # the same, in seconds since 1970
+
+
 def item_date(item):
-    """When a picture was taken, else when the item last changed."""
-    return getattr(item, "taken", "") or getattr(item, "modified", "") or ""
+    """When a picture was taken, else when the file itself last changed."""
+    taken = getattr(item, "taken", "") or ""
+    if taken >= EARLIEST_DATE:
+        return taken
+    return getattr(item, "modified", "") or ""
+
+
+def pick_cover(items, is_image, date, name):
+    """The newest picture, else the newest video; None if there are none.
+
+    Takes accessors, so that listings and the drive index choose alike.
+    """
+    items = list(items)
+    pool = [item for item in items if is_image(item)] or items
+    if not pool:
+        return None
+    dates = [date(item) for item in pool]
+    newest = max(dates)
+    # Only ties need their names compared, which is the slow part.
+    return min((item for item, when in zip(pool, dates) if when == newest),
+               key=lambda item: natural_key(name(item)))
 
 
 def sort_items(items, order=SORT_NAME):
@@ -73,10 +100,17 @@ def sort_items(items, order=SORT_NAME):
     return sorted(items, key=lambda it: natural_key(it.name))
 
 
-def normalise_order(order):
-    return order if order in SORT_LABELS else SORT_NAME
+def normalise_order(order, default=SORT_NAME):
+    return order if order in SORT_LABELS else default
+
+
+def sort_files(files, media_order, other_order=SORT_NAME):
+    """Pictures and videos in their order, then every other file."""
+    files = list(files)
+    return (sort_items([f for f in files if f.is_media], media_order) +
+            sort_items([f for f in files if not f.is_media], other_order))
 
 
 __all__ = ["SORT_NAME", "SORT_NAME_DESC", "SORT_NEWEST", "SORT_OLDEST",
            "SORT_ORDERS", "SORT_LABELS", "fold", "natural_key", "sort_items",
-           "item_date", "normalise_order"]
+           "item_date", "pick_cover", "sort_files", "normalise_order"]

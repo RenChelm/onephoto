@@ -28,14 +28,16 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.loader import Loader
-from kivy.metrics import dp
+from kivy.uix.modalview import ModalView
 from kivy.uix.screenmanager import (NoTransition, ScreenManager,
                                     SlideTransition)
 
 from onephoto import __version__, droid, theme as T
 from onephoto.auth import Authenticator
+from onephoto.background import RemoteBackup
 from onephoto.backup import BackupService, IDLE, NEEDS_ACCESS, RUNNING
-from onephoto.cache import ImageCache, ListingCache, tune_decoded_cache
+from onephoto.cache import (ImageCache, ListingCache, reload_guard,
+                            tune_decoded_cache)
 from onephoto.config import Config
 from onephoto.driveindex import DriveIndex
 from onephoto.device import plural
@@ -47,6 +49,7 @@ from onephoto.ui.backupscreen import BackupScreen
 from onephoto.ui.browser import BrowserScreen
 from onephoto.ui.devicefolders import DeviceFoldersScreen
 from onephoto.ui.login import LoginScreen
+from onephoto.ui.manage import FileManager
 from onephoto.ui.settings import PICK_STARTUP, PickerScreen, SettingsScreen
 from onephoto.ui.viewer import ViewerScreen
 from onephoto.ui.widgets import Toast
@@ -55,11 +58,6 @@ KEY_BACK = 27
 # One back swipe arriving both as Android's back callback and as the back
 # key must count once: the second within this many seconds is ignored.
 BACK_DEDUPE_SECONDS = 0.5
-# A back arriving this soon after a touch that began in the back-gesture
-# edge zone is taken to be that touch's swipe: whatever the touch did (on
-# Android, a back swipe's first touch is cancelled into a tap) is undone
-# before going back.
-EDGE_TOUCH_SECONDS = 1.5
 
 
 class OnePhotoApp(App):
@@ -127,11 +125,17 @@ class OnePhotoApp(App):
             os.path.join(cache_dir, droid.SHARED_CACHE_DIR),
             lambda: self.graph)
         self.library = make_library()
-        self.backup = BackupService(self, data_dir, self.library)
+        # On Android backups have a process of their own, so that they
+        # need no open app; see onephoto/background.py.
+        backup_class = RemoteBackup if droid.IS_ANDROID else BackupService
+        self.backup = backup_class(self, data_dir, self.library)
         self.backup.listeners.append(self._on_backup_status)
         self.actions = ItemActions(self)
+        self.files = FileManager(self)
+        reload_guard.on_lost = self._pictures_lost
         self.account = dict(self.prefs.get("account_cache") or {})
-        self._backup_reported = IDLE
+        # One may be under way already, started with the app closed.
+        self._backup_reported = self.backup.status.state
 
         self.manager = ScreenManager(transition=NoTransition())
         self.login = LoginScreen(self)
@@ -157,12 +161,9 @@ class OnePhotoApp(App):
                        signed_in=self.auth.signed_in)
 
         Window.bind(on_keyboard=self._on_keyboard)
-        Window.bind(on_touch_down=self._note_touch)
+        # The touches that begin a back swipe are kept from the app in
+        # Java: see tools/android/java/.../BackSwipeFilter.java.
         droid.bind_back(self.on_back_gesture)
-        # Back-gesture edge zones (left, right) in pixels; read from Android
-        # once the window is up, and again on resume (navigation may change).
-        self.edge_zone = (0, 0)
-        self._edge_touch = None
         return self.manager
 
     def on_start(self):
@@ -170,10 +171,10 @@ class OnePhotoApp(App):
         # Gallery's share sheet) arrive as the launch intent when the app
         # was closed, and through on_new_intent when it was already open.
         droid.bind_new_intent(self._on_intent)
-        Clock.schedule_once(lambda _dt: self._read_edges(), 0.5)
         Clock.schedule_once(lambda _dt: self._on_intent(
             droid.launch_intent()), 0.3)
         Clock.schedule_once(lambda _dt: self.resume_backups(), 1.5)
+        Clock.schedule_once(lambda _dt: self.backup.sync_schedule(), 1.8)
         Clock.schedule_once(lambda _dt: self.start_index(), 2.0)
 
     def start_index(self):
@@ -189,7 +190,7 @@ class OnePhotoApp(App):
 
         def work():
             try:
-                index.load()
+                index.load()             # or waits, in sync, for the load
                 index.sync()
             except Exception:                          # noqa: BLE001
                 pass                    # offline: try again next time
@@ -209,9 +210,9 @@ class OnePhotoApp(App):
         ScreenManager only stops the transition it holds when the screen
         changes; swapping in a new one first would leave the old one
         running, and when it ended it would remove its outgoing screen --
-        which, after a quick there-and-back (a picture opened by the touch
-        that began a back swipe, then the back), is the screen now showing,
-        leaving no screen at all: black, and deaf to touches.
+        which, after a quick there-and-back (back pressed mid-slide), is
+        the screen now showing, leaving no screen at all: black, and deaf
+        to touches.
         """
         manager = self.manager
         if manager.transition.is_active:
@@ -254,6 +255,28 @@ class OnePhotoApp(App):
     def close_picker(self):
         self._slide(self.picker.return_to or "settings", "right")
 
+    def pick_destination(self, title, label, items, on_pick):
+        """Choose the folder to move or copy ``items`` to."""
+        self.picker.set_target(title, label, items, on_pick)
+        self.picker.return_to = self.manager.current
+        self._slide("picker", "left")
+
+    def files_changed(self, removed, replaced):
+        """The app changed things in OneDrive."""
+        self.viewer.files_changed(removed, replaced)
+        self.browser.files_changed()
+        if self.manager.current == "picker":
+            self.picker.refresh()
+
+    def _pictures_lost(self, paths):
+        """Cached pictures had gone when the GL context was reloaded."""
+        self.images.files_lost(paths)
+        self.full_images.files_lost(paths)
+        self.browser.reload_thumbs()
+        if self.manager.current == "viewer":
+            for pane in self.viewer.pager.panes:
+                pane.reload_picture()
+
     def open_device_folders(self):
         self.device_folders.return_to = self.manager.current
         self._slide("devicefolders", "left")
@@ -276,6 +299,7 @@ class OnePhotoApp(App):
         self._switch("browser")
         self.refresh_account()
         self.resume_backups()
+        self.backup.sync_schedule()
         self.start_index()
 
     def refresh_account(self):
@@ -323,7 +347,8 @@ class OnePhotoApp(App):
 
     def on_write_access_granted(self):
         self._back_from_login()
-        Toast.show("Backup is allowed now")
+        Toast.show("OnePhoto can change your OneDrive now")
+        self.backup.sync_schedule()
         self.backup.kick()
         if self.prefs.backup_folders and self._pending_folder_run:
             self.backup.start_folders()
@@ -356,7 +381,22 @@ class OnePhotoApp(App):
             return
         if manual:
             Toast.show("Backing up...")
-        self.backup.start_folders()
+        self.backup.sync_schedule()
+        self.backup.start_folders(manual=manual)
+        if not manual:
+            return
+        if not droid.has_media_permission() or droid.has_video_permission():
+            self.ask_for_notifications()
+            return
+        # Pictures were allowed and videos not: those would never go up.
+        # One question at a time is all Android takes.
+        def answered(granted):
+            if granted:
+                self.backup.start_folders(manual=True)
+            self.ask_for_notifications()
+
+        droid.request_permissions(["android.permission.READ_MEDIA_VIDEO"],
+                                  answered)
 
     def resume_backups(self):
         """Finish shared items left over and run the automatic backup."""
@@ -365,7 +405,15 @@ class OnePhotoApp(App):
         if self.backup.pending_shared():
             self.backup.kick()
         if self.backup.should_auto_run():
-            self.backup.start_folders()
+            self.backup.start_folders(manual=False)
+
+    def ask_for_notifications(self):
+        """A backup running with the app closed shows itself by one."""
+        if self.backup.background and \
+                not droid.has_notification_permission():
+            droid.request_permissions(
+                ["android.permission.POST_NOTIFICATIONS"],
+                lambda _granted: None)
 
     def _on_intent(self, intent):
         """Take shared URIs out of an intent, then handle them on Kivy's thread.
@@ -411,7 +459,9 @@ class OnePhotoApp(App):
             self.settings_screen.on_backup_status(status)
         self.browser.on_backup_status(status)
         previous, self._backup_reported = self._backup_reported, status.state
-        if previous == RUNNING and status.state == IDLE and status.message:
+        if previous == RUNNING and status.state == IDLE and \
+                status.message and (status.total or not status.quiet):
+            # Not for each look Android has that finds nothing new.
             Toast.show(status.message if status.phase == "folders" else
                        "Shared items: %s" % status.message, duration=3.2)
         elif status.state == NEEDS_ACCESS and previous != NEEDS_ACCESS:
@@ -441,78 +491,45 @@ class OnePhotoApp(App):
         return self.go_back()  # False: Kivy puts the app in the background
 
     def go_back(self):
-        """One step back; False if there is nothing to go back from.
-
-        If the back follows a touch that began in the back-gesture edge
-        zone, that touch was the start of the swipe -- Android hands it to
-        the app and then cancels it, and the cancel arrives as a finger
-        lifted, a tap -- so whatever it opened is undone first.
-        """
-        self._undo_edge_touch()
-        return self._step_back()
-
-    def _step_back(self):
+        """One step back; False if there is nothing to go back from."""
         screen = self.manager.current_screen
         handler = getattr(screen, "handle_back", None)
         return bool(handler and handler())
 
-    # -- back swipes that began as taps -------------------------------------
-    def _read_edges(self):
-        edges = droid.gesture_edges()
-        if edges is not None:
-            self.edge_zone = edges
-        elif droid.IS_ANDROID:
-            self.edge_zone = (dp(24), dp(24))   # typical, if unreadable
-
-    def _nav_state(self):
-        return (self.manager.current,
-                tuple(entry["id"] for entry in self.browser.stack))
-
-    def _note_touch(self, _window, touch):
-        left, right = self.edge_zone
-        if (left and touch.x < left) or (right and
-                                         touch.x > Window.width - right):
-            self._edge_touch = (time.time(), self._nav_state())
-        else:
-            self._edge_touch = None
-        return False                       # carry on to the widgets
-
-    def _undo_edge_touch(self):
-        noted, self._edge_touch = self._edge_touch, None
-        if noted is None or time.time() - noted[0] > EDGE_TOUCH_SECONDS:
-            return
-        before = noted[1]
-        for _step in range(3):
-            if self._nav_state() == before or not self._step_back():
-                break
-
     def on_back_gesture(self):
         """Android's back gesture (droid.bind_back), on the Kivy thread.
 
-        Goes back a step, or else puts the app in the background itself:
-        unlike the back key, nothing after this will.
+        Closes the menu or dialog on top, else goes back a step, or else
+        puts the app in the background itself: unlike the back key, nothing
+        after this will.
         """
         if not self._once("gesture"):
             return
+        for child in Window.children:
+            if isinstance(child, ModalView):
+                child.dismiss()          # topmost first
+                return
         if not self.go_back():
             droid.move_to_back()
 
     def on_pause(self):
         perf.log.paused()
+        self.backup.sync_schedule()
         # Android may end a paused app without calling on_stop.
         threading.Thread(target=self.index.flush, daemon=True).start()
         return True
 
     def on_resume(self):
         perf.log.resumed()
-        self._read_edges()
+        self.auth.reload()     # the backup process may have refreshed it
         self.resume_backups()
         self.start_index()
         return True
 
     def on_stop(self):
         for closer in (self.index.flush, self.graph.shutdown,
-                       self.actions.shutdown, self.backup.cancel):
+                       self.actions.shutdown, self.files.shutdown,
+                       self.backup.app_closing):
             try:
                 closer()
             except Exception:                          # noqa: BLE001

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 renchelm
-"""Settings screen, and the folder picker used for the startup folder and
-the backup destination."""
+"""Settings screen, and the folder picker used for the startup folder, the
+backup destination and where files are moved or copied to."""
 
 import os
 import shutil
@@ -13,7 +13,6 @@ from kivy.graphics import Color, RoundedRectangle
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.scrollview import ScrollView
 from kivy.uix.widget import Widget
 
 from .. import backup as B
@@ -22,8 +21,9 @@ from .. import theme as T
 from ..config import VIEW_FOLDERS, VIEW_PHOTOS
 from ..device import human_size, plural
 from ..graph import ROOT_ID
-from ..sorting import SORT_LABELS, SORT_ORDERS, normalise_order
+from ..sorting import SORT_LABELS, SORT_NEWEST, SORT_ORDERS, normalise_order
 from .base import BottomSheet, Page
+from .scrolling import scroll_view
 from .tiles import EntryList
 from .widgets import (Body, Icon, ProgressStrip, RoundedButton,
                       SegmentedControl, Toast, Toggle, TopBar)
@@ -32,6 +32,7 @@ PICK_STARTUP = "startup"
 PICK_BACKUP = "backup"
 # Where one backed-up phone folder's files go (PickerScreen.dest_folder).
 PICK_FOLDER_DEST = "folder_dest"
+PICK_TARGET = "target"           # of a move or copy
 
 
 def _usage_text(usage):
@@ -137,7 +138,7 @@ class SettingsScreen(Page):
         self.bar = TopBar(title="Settings", on_back=app.close_settings_screen)
         root.add_widget(self.bar)
 
-        scroll = ScrollView(do_scroll_x=False)
+        scroll = scroll_view()
         body = BoxLayout(orientation="vertical", size_hint_y=None,
                          padding=(T.PAGE_PAD, dp(6), T.PAGE_PAD, dp(24)),
                          spacing=dp(6))
@@ -182,15 +183,19 @@ class SettingsScreen(Page):
             on_change=self._set_mode, height=dp(40))
         mode_box.add_widget(self.mode_segment)
         browsing.add_widget(mode_box)
-        self.sort_row = SettingRow("sort", "Sort order", "")
+        self.sort_row = SettingRow("sort", "Photo and video order", "")
         self.sort_row.bind(on_release=lambda *_a: self._choose_sort())
         browsing.add_widget(self.sort_row)
+        self.folder_sort_row = SettingRow("folder", "Folder order", "")
+        self.folder_sort_row.bind(
+            on_release=lambda *_a: self._choose_sort("folder_sort"))
+        browsing.add_widget(self.folder_sort_row)
         self.first_row = SettingRow(
-            "photos", "Folders with pictures first",
-            "Photos view puts empty folders last",
-            toggle=app.prefs.get("pictures_first"))
+            "photos", "Empty folders last",
+            "In Photos view, ahead of the folder order",
+            toggle=app.prefs.get("empty_folders_last"))
         self.first_row.bind(
-            on_release=lambda *_a: self._flip("pictures_first",
+            on_release=lambda *_a: self._flip("empty_folders_last",
                                               self.first_row))
         browsing.add_widget(self.first_row)
         self.hidden_row = SettingRow("eyeoff", "Hidden albums", "")
@@ -216,9 +221,12 @@ class SettingsScreen(Page):
                                          chevron=False)
         self.backup_now_row.bind(on_release=lambda *_a: self._backup_now())
         backup.add_widget(self.backup_now_row)
+        closed_too = app.backup.background
         self.backup_auto_row = SettingRow(
-            "refresh", "Back up when OnePhoto opens",
-            "New pictures in the chosen folders",
+            "refresh", "Back up automatically" if closed_too
+            else "Back up when OnePhoto opens",
+            "New pictures, even with OnePhoto closed" if closed_too
+            else "New pictures in the chosen folders",
             toggle=app.prefs.get("backup_auto"))
         self.backup_auto_row.bind(
             on_release=lambda *_a: self._flip("backup_auto",
@@ -302,7 +310,9 @@ class SettingsScreen(Page):
             # Last time's figure until the fresh one arrives.
             self.usage_row.value = _usage_text(quota)
         self.sort_row.value = SORT_LABELS[normalise_order(
-            prefs.get("sort_order"))]
+            prefs.get("media_sort"), SORT_NEWEST)]
+        self.folder_sort_row.value = SORT_LABELS[normalise_order(
+            prefs.get("folder_sort"))]
         hidden = prefs.hidden_albums
         self.hidden_row.value = (plural(len(hidden), "album") + " hidden"
                                  if hidden else "None")
@@ -316,7 +326,7 @@ class SettingsScreen(Page):
         else:
             self.backup_folders_row.value = "None chosen yet"
         self.backup_root_row.value = prefs.get("backup_root") or "/"
-        self.first_row.toggle.active = bool(prefs.get("pictures_first"))
+        self.first_row.toggle.active = bool(prefs.get("empty_folders_last"))
         self._sync_perf()
         self.backup_auto_row.toggle.active = bool(prefs.get("backup_auto"))
         self.backup_wifi_row.toggle.active = bool(
@@ -447,16 +457,18 @@ class SettingsScreen(Page):
         Toast.show("Performance log deleted")
         self._sync_perf()
 
-    def _choose_sort(self):
-        current = normalise_order(self.app.prefs.get("sort_order"))
-        entries = [("check" if value == current else "none", label,
-                    lambda v=value: self._set_sort(v))
-                   for value, label in SORT_ORDERS]
-        BottomSheet("Sort by", entries).open()
+    def _choose_sort(self, key="media_sort"):
+        default = SORT_NEWEST if key == "media_sort" else SORT_ORDERS[0][0]
+        current = normalise_order(self.app.prefs.get(key), default)
+        BottomSheet(
+            "Photos and videos by" if key == "media_sort" else "Folders by",
+            [("check" if value == current else "none", label,
+              lambda v=value: self._set_sort(key, v))
+             for value, label in SORT_ORDERS]).open()
 
-    def _set_sort(self, order):
-        self.app.prefs.set("sort_order", order)
-        self.sort_row.value = SORT_LABELS[order]
+    def _set_sort(self, key, order):
+        self.app.prefs.set(key, order)
+        self.on_pre_enter()
 
     def _show_hidden(self):
         hidden = self.app.prefs.hidden_albums
@@ -483,6 +495,10 @@ class SettingsScreen(Page):
         value = not bool(self.app.prefs.get(key))
         self.app.prefs.set(key, value)
         row.toggle.active = value
+        if key in ("backup_auto", "backup_wifi_only"):
+            self.app.backup.sync_schedule()
+            if key == "backup_auto" and value:
+                self.app.ask_for_notifications()
 
     def _backup_now(self):
         service = self.app.backup
@@ -517,6 +533,7 @@ class PickerScreen(Page):
         self.app = app
         self.purpose = PICK_STARTUP
         self.dest_folder = None         # {"id", "name"} for PICK_FOLDER_DEST
+        self.target = None              # for PICK_TARGET: see set_target
         self.return_to = "settings"
         self.stack = [{"id": ROOT_ID, "name": "OneDrive", "path": "/"}]
         self._token = 0
@@ -524,6 +541,7 @@ class PickerScreen(Page):
 
         root = BoxLayout(orientation="vertical")
         self.bar = TopBar(title="Choose folder", on_back=self.go_back)
+        self.bar.add_action("plus", self._new_folder)
         root.add_widget(self.bar)
         self.progress = ProgressStrip()
         root.add_widget(self.progress)
@@ -549,6 +567,9 @@ class PickerScreen(Page):
         if self.purpose == PICK_BACKUP:
             self.use_button.text = "Back up into this folder"
             self.use_button.icon = "upload"
+        elif self.purpose == PICK_TARGET:
+            self.use_button.text = self.target["label"]
+            self.use_button.icon = "move"
         elif self.purpose == PICK_FOLDER_DEST:
             self.use_button.text = "Send \"%s\" here" % (
                 (self.dest_folder or {}).get("name") or "this folder")
@@ -568,6 +589,9 @@ class PickerScreen(Page):
         self.progress.active = True
         self.bar.title = self.current["name"]
         self.bar.subtitle = self.current["path"]
+        if self.purpose == PICK_TARGET:
+            self.bar.subtitle = "%s to %s" % (self.target["title"],
+                                              self.current["path"])
         self.bar.show_back(True)
         threading.Thread(target=self._load, args=(token,), daemon=True).start()
 
@@ -583,6 +607,10 @@ class PickerScreen(Page):
         if token != self._token:
             return
         self.progress.active = False
+        if self.purpose == PICK_TARGET:
+            # A folder cannot go inside itself.
+            moving = self.target["ids"]
+            folders = [f for f in folders if f.id not in moving]
         self._folders = folders
         self.list.data = [{
             "item_id": folder.id,
@@ -618,8 +646,29 @@ class PickerScreen(Page):
     def handle_back(self):
         return self.go_back()
 
+    def set_target(self, title, label, items, on_pick):
+        self.purpose = PICK_TARGET
+        self.dest_folder = None
+        self.target = {"title": title, "label": label, "pick": on_pick,
+                       "ids": {item.id for item in items}}
+
+    def _new_folder(self):
+        self.app.files.ask_new_folder(dict(self.current), self._enter)
+
+    def _enter(self, folder):
+        if self.app.manager.current != self.name:
+            return
+        self.stack.append({"id": folder.id, "name": folder.name,
+                           "path": folder.path})
+        self.refresh()
+
     def _choose(self):
         target = self.current
+        if self.purpose == PICK_TARGET:
+            pick = self.target["pick"]
+            self.app.close_picker()
+            pick(dict(target))
+            return
         if self.purpose == PICK_BACKUP:
             self.app.prefs.set("backup_root", target["path"] or "/")
             Toast.show("Backups go into %s" % (target["path"] or "/"))

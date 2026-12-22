@@ -11,8 +11,9 @@ import math
 from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.core.window import Window
-from kivy.graphics import (Color, Ellipse, Line, PopMatrix, PushMatrix,
-                           Rectangle, RoundedRectangle, Translate, Triangle)
+from kivy.graphics import (Color, Ellipse, InstructionGroup, Line, PopMatrix,
+                           PushMatrix, Rectangle, RoundedRectangle, Translate,
+                           Triangle)
 from kivy.graphics.texture import Texture
 from kivy.metrics import dp
 from kivy.properties import (BooleanProperty, ColorProperty, NumericProperty,
@@ -296,6 +297,41 @@ def _paint_eyeoff(cx, cy, r, w):
     _stroke([cx - r * 0.85, cy - r * 0.85, cx + r * 0.85, cy + r * 0.85], w)
 
 
+def _paint_play(cx, cy, r, _w):
+    Triangle(points=[cx - r * 0.5, cy + r * 0.8, cx - r * 0.5, cy - r * 0.8,
+                     cx + r * 0.85, cy])
+
+
+def _paint_move(cx, cy, r, w):
+    # A folder's outline with an arrow going into it.
+    _stroke([cx - r, cy - r * 0.8, cx - r, cy + r * 0.8, cx - r * 0.3,
+             cy + r * 0.8, cx, cy + r * 0.5, cx + r, cy + r * 0.5, cx + r,
+             cy - r * 0.8], w, close=True)
+    _stroke([cx - r * 0.45, cy - r * 0.15, cx + r * 0.45, cy - r * 0.15], w)
+    _stroke([cx + r * 0.1, cy + r * 0.2, cx + r * 0.45, cy - r * 0.15,
+             cx + r * 0.1, cy - r * 0.5], w)
+
+
+def _paint_copy(cx, cy, r, w):
+    Line(rounded_rectangle=(cx - r * 0.3, cy - r * 0.35, r * 1.2, r * 1.3,
+                            r * 0.18), width=w)
+    _stroke([cx - r * 0.6, cy + r * 0.4, cx - r * 0.9, cy + r * 0.4,
+             cx - r * 0.9, cy - r * 0.9, cx + r * 0.25, cy - r * 0.9,
+             cx + r * 0.25, cy - r * 0.65], w)
+
+
+def _paint_info(cx, cy, r, w):
+    Line(circle=(cx, cy, r * 0.92), width=w)
+    _stroke([cx, cy + r * 0.12, cx, cy - r * 0.5], w)
+    knob = r * 0.12
+    Ellipse(pos=(cx - knob, cy + r * 0.42 - knob), size=(knob * 2, knob * 2))
+
+
+def _paint_select(cx, cy, r, w):
+    Line(circle=(cx, cy, r * 0.92), width=w)
+    _paint_check(cx, cy, r * 0.55, w)
+
+
 def _paint_phone(cx, cy, r, w):
     Line(rounded_rectangle=(cx - r * 0.6, cy - r, r * 1.2, r * 2, r * 0.22),
          width=w)
@@ -313,6 +349,8 @@ _PAINTERS = {
     "edit": _paint_edit, "open": _paint_open, "download": _paint_download,
     "upload": _paint_upload, "wallpaper": _paint_wallpaper, "eye": _paint_eye,
     "eyeoff": _paint_eyeoff, "phone": _paint_phone,
+    "play": _paint_play, "move": _paint_move, "copy": _paint_copy,
+    "info": _paint_info, "select": _paint_select,
     "none": lambda *_args: None,      # keeps a row's text aligned
 }
 
@@ -335,6 +373,23 @@ class IconButton(ButtonBehavior, Icon):
             Ellipse(pos=(self.width / 2.0 - radius,
                          self.height / 2.0 - radius),
                     size=(radius * 2, radius * 2))
+
+
+class Badge(Icon):
+    """An icon on a round backing, to lie over a picture."""
+
+    backing = ColorProperty((0, 0, 0, 0.55))
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("size_hint", (None, None))
+        kwargs.setdefault("color", (1, 1, 1, 1))
+        super().__init__(**kwargs)
+
+    def draw_background(self):
+        Color(*self.backing)
+        side = min(self.width, self.height)
+        Ellipse(pos=((self.width - side) / 2.0, (self.height - side) / 2.0),
+                size=(side, side))
 
 
 class LabeledIconButton(ButtonBehavior, BoxLayout):
@@ -758,17 +813,23 @@ class Field(TextInput):
         kwargs.setdefault("font_size", T.FONT_MD)
         kwargs.setdefault("padding", (dp(12), dp(12)))
         super().__init__(**kwargs)
+        # Ahead of what TextInput draws itself, which must stay: its cursor,
+        # and the colour the text is drawn in.
+        self._backing = InstructionGroup()
+        self.canvas.before.insert(0, self._backing)
         self.bind(pos=self._redraw, size=self._redraw, focus=self._redraw)
         self._redraw()
 
     def _redraw(self, *_args):
-        self.canvas.before.clear()
-        with self.canvas.before:
-            Color(*T.SURFACE_HI)
-            RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(10)] * 4)
-            Color(*(T.ACCENT if self.focus else T.OUTLINE))
-            Line(rounded_rectangle=(self.x, self.y, self.width, self.height,
-                                    dp(10)), width=dp(1))
+        backing = self._backing
+        backing.clear()
+        backing.add(Color(*T.SURFACE_HI))
+        backing.add(RoundedRectangle(pos=self.pos, size=self.size,
+                                     radius=[dp(10)] * 4))
+        backing.add(Color(*(T.ACCENT if self.focus else T.OUTLINE)))
+        backing.add(Line(rounded_rectangle=(self.x, self.y, self.width,
+                                            self.height, dp(10)),
+                         width=dp(1)))
 
 
 class EmptyState(BoxLayout):
@@ -950,7 +1011,7 @@ class Toast(Body):
         anim.start(toast)
 
 
-__all__ = ["Icon", "IconButton", "LabeledIconButton", "Toggle", "TickBox",
+__all__ = ["Icon", "Badge", "IconButton", "LabeledIconButton", "Toggle", "TickBox",
            "RoundedImage", "Surface", "Body", "RoundedButton", "TopBar",
            "SegmentedControl", "Field", "EmptyState", "ProgressStrip",
            "FillBar", "Toast", "cover_region", "scrim_texture"]

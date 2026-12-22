@@ -151,6 +151,8 @@ class FakeHTTP:
         self.sessions = {}
         self.ranges = []             # every Content-Range received
         self.fail_paths = set()      # uploads to these paths answer 500
+        self.drive = None            # a FakeGraph: serves changes to it
+        self.changes = []            # (method, url) of each change asked
         self._lock = threading.Lock()
         self._next = 0
 
@@ -183,6 +185,11 @@ class FakeHTTP:
                 return FakeResponse(404, {"error": {"code": "itemNotFound"}})
             with open(source, "rb") as fh:
                 return FakeResponse(200, body=fh.read())
+        if self.drive is not None and "/me/drive/" in url:
+            answer = self.drive.change(method, url, json or {})
+            if answer is not None:
+                self.changes.append((method, url))
+                return answer
         return FakeResponse(400, {"error": {"message": "fake: %s %s"
                                             % (method, url)}})
 
@@ -227,6 +234,17 @@ class FakeHTTP:
             self.sessions.pop(sid, None)
         return FakeResponse(201, _item_json(path, self.files[path]))
 
+    def get(self, url, timeout=None, allow_redirects=True):
+        """What an upload session has so far, or how a copy is doing."""
+        if url.startswith("fake://copy/"):
+            return FakeResponse(200, {"status": "completed"})
+        with self._lock:
+            session = self.sessions.get(url.rsplit("/", 1)[1])
+        if session is None:
+            return FakeResponse(404, {"error": {"code": "itemNotFound"}})
+        return FakeResponse(200, {"nextExpectedRanges":
+                                  ["%d-" % len(session["data"])]})
+
     def delete(self, url, timeout=None):
         self.sessions.pop(url.rsplit("/", 1)[1], None)
         return FakeResponse(204)
@@ -244,6 +262,7 @@ class FakeGraph(GraphClient):
         self.auth = None
         self.listings = listings
         self.session = FakeHTTP(sources)
+        self.session.drive = self
         self.upload_http = self.session
         self.latency = latency
         self.children = children
@@ -364,9 +383,70 @@ class FakeGraph(GraphClient):
         self._log(self._with_parent(raw, new_folder_id))
 
     def get_item(self, item_id):
+        if item_id in ("root", self.ROOT):
+            return DriveItem({"id": self.ROOT, "name": "root", "root": {},
+                              "folder": {}})
+        found = self._find(item_id)
+        if found is not None:
+            return DriveItem(found[1])
         return DriveItem({"id": item_id, "name": item_id,
                           "folder": {"childCount": 0},
                           "parentReference": {"path": "/drive/root:"}})
+
+    # -- changes, as Graph answers them ------------------------------------
+    def _find(self, item_id):
+        for folder_id, kids in self.children.items():
+            for kid in kids:
+                if kid["id"] == item_id:
+                    return folder_id, kid
+        return None
+
+    def change(self, method, url, body):
+        tail = url.split("/me/drive/", 1)[1]
+        if tail.startswith("items/"):
+            item_id, _, what = tail[6:].partition("/")
+        elif tail.startswith("root"):
+            item_id, _, what = tail.partition("/")
+        else:
+            return None
+        taken = FakeResponse(409, {"error": {"code": "nameAlreadyExists"}})
+        if method == "POST" and what == "children":
+            kids = self.children.setdefault(item_id, [])
+            if any(k["name"].lower() == body["name"].lower() for k in kids):
+                return taken
+            raw = {"id": "new-%d" % (self.delta_version + 1),
+                   "name": body["name"], "folder": {"childCount": 0}}
+            self.add_item(item_id, raw)
+            return FakeResponse(201, dict(raw))
+        found = self._find(item_id)
+        if found is None:
+            return FakeResponse(404, {"error": {"code": "itemNotFound"}})
+        parent, raw = found
+        dest = (body.get("parentReference") or {}).get("id")
+        dest = "root" if dest == self.ROOT else dest
+        if method == "DELETE" and not what:
+            self.remove_item(item_id)
+            return FakeResponse(204)
+        if method == "PATCH" and not what:
+            name = body.get("name", raw["name"])
+            where = dest or parent
+            if any(k["id"] != item_id and k["name"].lower() == name.lower()
+                   for k in self.children.get(where, [])):
+                return taken
+            raw["name"] = name
+            if dest and dest != parent:
+                self.children.setdefault(dest, [])
+                self.move_item(item_id, dest)
+            else:
+                self._log(self._with_parent(raw, parent))
+            return FakeResponse(200, {"id": item_id, "name": name})
+        if method == "POST" and what == "copy":
+            new = dict(raw, id="copy-%d" % (self.delta_version + 1),
+                       name=body["name"])
+            self.add_item(dest, new)
+            return FakeResponse(202, headers={
+                "Location": "fake://copy/%s" % new["id"]})
+        return None
 
     def me(self):
         return {"name": "Sample Account", "email": "sample@example.com"}
@@ -409,6 +489,9 @@ class FakeAuth:
 
     def access_token(self, force_refresh=False):
         return "preview-token"
+
+    def reload(self):
+        pass
 
     def sign_out(self):
         self.signed_in = False

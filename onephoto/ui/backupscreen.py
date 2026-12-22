@@ -9,24 +9,31 @@ stops it.  Below, a row for each file going up, with its own progress bar
 and speed; how many are still waiting; and the files finished lately, with
 how long each took.
 
-The backup service publishes a snapshot whenever something changes (file
-progress at most a few times a second); the screen redraws from it.  Rows
-for uploads in progress are kept and updated rather than rebuilt, so their
-bars move smoothly.
+The backup service hands over a snapshot a few times a second at most, and
+the screen updates from it.  Rows are never rebuilt: an upload's row passes
+to the next file in the same place, so the page does not bounce between
+files, and the finished list has rows only for the part of it in view.
 """
 
 import time
 
+from kivy.clock import Clock
 from kivy.metrics import dp
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.scrollview import ScrollView
+from kivy.uix.widget import Widget
 
 from .. import backup as B
 from .. import theme as T
 from ..device import human_size, plural
 from .base import Page
+from .scrolling import scroll_view
 from .settings import Card, _section
 from .widgets import Body, Icon, FillBar, RoundedButton, TopBar
+
+
+ROW_HEIGHT = dp(64)
+# Finished rows kept ready above and below the part of the list in view.
+SPARE_ROWS = 2
 
 
 def speed_text(bytes_per_second):
@@ -72,7 +79,7 @@ class FileRow(BoxLayout):
 
     def __init__(self, **kwargs):
         kwargs.setdefault("size_hint_y", None)
-        kwargs.setdefault("height", dp(64))
+        kwargs.setdefault("height", ROW_HEIGHT)
         kwargs.setdefault("spacing", dp(12))
         kwargs.setdefault("padding", (dp(16), dp(8)))
         super().__init__(**kwargs)
@@ -127,6 +134,70 @@ class FileRow(BoxLayout):
             self.detail.text = "%s  %s" % (human_size(finished.size), words)
 
 
+class FinishedList(Widget):
+    """The finished files, with rows only for those in or near view.
+
+    As tall as the whole list, inside the page's ScrollView.  Not a
+    RecycleView: that has to do the scrolling itself, and it fills its rows
+    by position, so one new file at the top would redraw every row's text.
+    Here a row stays with its file for as long as that is in view.
+    """
+
+    def __init__(self, scroll, page, **kwargs):
+        kwargs.setdefault("size_hint_y", None)
+        kwargs.setdefault("height", 0)
+        super().__init__(**kwargs)
+        self.files = ()
+        self._scroll, self._page = scroll, page
+        self._rows = {}              # id(Finished) -> (Finished, FileRow)
+        # Rows out of use.  How many are in view varies while scrolling, and
+        # dropped widgets would pile up for the garbage collector to stop on.
+        self._pool = []
+        self._trigger = Clock.create_trigger(self._place, -1)
+        self.bind(pos=self._trigger, size=self._trigger)
+        scroll.bind(scroll_y=self._trigger, size=self._trigger)
+        page.bind(size=self._trigger)
+
+    def show(self, files):
+        if files == self.files:
+            return
+        self.files = files
+        self.height = len(files) * ROW_HEIGHT
+        self._trigger()
+
+    def _in_view(self):
+        """The indexes of the files to have rows for."""
+        view = self._scroll.height
+        bottom = self._scroll.scroll_y * (self._page.height - view)
+        first = int((self.top - bottom - view) // ROW_HEIGHT) - SPARE_ROWS
+        last = int((self.top - bottom) // ROW_HEIGHT) + SPARE_ROWS
+        return range(max(0, first), min(len(self.files), last + 1))
+
+    def _place(self, *_args):
+        wanted = [(index, self.files[index]) for index in self._in_view()]
+        keep = {id(finished) for _index, finished in wanted}
+        spare = [self._rows.pop(key)[1] for key in list(self._rows)
+                 if key not in keep]
+        for index, finished in wanted:
+            held = self._rows.get(id(finished))
+            if held is None:
+                if spare:
+                    row = spare.pop()
+                else:
+                    row = (self._pool.pop() if self._pool
+                           else FileRow(size_hint_x=None))
+                    self.add_widget(row)
+                row.show_finished(finished)
+                # Holding the file keeps its id from being reused.
+                held = self._rows[id(finished)] = (finished, row)
+            row = held[1]
+            row.width = self.width
+            row.pos = (self.x, self.top - (index + 1) * ROW_HEIGHT)
+        for row in spare:
+            self.remove_widget(row)
+            self._pool.append(row)
+
+
 class BackupScreen(Page):
     def __init__(self, app, **kwargs):
         super().__init__(name="backup", **kwargs)
@@ -134,14 +205,14 @@ class BackupScreen(Page):
         self.return_to = "browser"
         self.status = app.backup.status
         self._rows = {}              # key -> FileRow for uploads under way
-        self._recent_keys = None
+        self._free_rows = []         # still shown, waiting for the next file
 
         root = BoxLayout(orientation="vertical")
         self.bar = TopBar(title="Backup", on_back=self.go_back)
         self.bar.show_back(True)
         root.add_widget(self.bar)
 
-        scroll = ScrollView(do_scroll_x=False)
+        scroll = scroll_view()
         body = BoxLayout(orientation="vertical", size_hint_y=None,
                          padding=(T.PAGE_PAD, dp(10), T.PAGE_PAD, dp(24)),
                          spacing=dp(8))
@@ -185,6 +256,8 @@ class BackupScreen(Page):
                             padding=(dp(6), 0))
         self.recent_title = _section("Finished")
         self.recent_card = Card()
+        self.recent_list = FinishedList(scroll, body)
+        self.recent_card.add_widget(self.recent_list)
         for widget in (self.active_title, self.active_card, self.waiting,
                        self.recent_title, self.recent_card):
             body.add_widget(widget)
@@ -202,13 +275,16 @@ class BackupScreen(Page):
             self.render(status)
 
     def on_pre_enter(self, *_args):
-        self.render(self.app.backup.status)
+        self.render(self.app.backup.snapshot())
 
     def render(self, status):
         self._render_summary(status)
-        self._render_active(status.files)
-        left = status.total - status.done - len(status.files)
-        if status.running and left > 0:
+        unfinished = status.total - status.done if status.running else 0
+        # Between one file ending and the next starting its row stays put.
+        slots = max(len(status.files), min(unfinished, B.UPLOAD_PARALLEL))
+        self._render_active(status.files, slots)
+        left = unfinished - len(self._rows) - len(self._free_rows)
+        if left > 0:
             self.waiting.text = "%s waiting" % plural(left, "more file")
             self.waiting.opacity, self.waiting.height = 1, dp(24)
         else:
@@ -286,32 +362,32 @@ class BackupScreen(Page):
             self.action.text, self.action.icon = "Back up now", "upload"
             self.action.bg = T.ACCENT
 
-    def _render_active(self, files):
-        keys = [upload.key for upload in files]
+    def _render_active(self, files, slots):
+        """A row per upload, and no fewer than ``slots`` of those there are."""
+        keys = {upload.key for upload in files}
         for key in list(self._rows):
             if key not in keys:
-                self.active_card.remove_widget(self._rows.pop(key))
+                self._free_rows.append(self._rows.pop(key))
         for upload in files:
             row = self._rows.get(upload.key)
             if row is None:
-                row = self._rows[upload.key] = FileRow()
-                self.active_card.add_widget(row)
+                if self._free_rows:
+                    row = self._free_rows.pop(0)
+                else:
+                    row = FileRow()
+                    self.active_card.add_widget(row)
+                self._rows[upload.key] = row
             row.show_progress(upload)
-        shown = bool(files)
+        while self._free_rows and \
+                len(self._rows) + len(self._free_rows) > slots:
+            self.active_card.remove_widget(self._free_rows.pop())
+        shown = bool(self._rows or self._free_rows)
         self.active_title.opacity = 1 if shown else 0
         self.active_title.height = dp(28) if shown else 0
         self.active_card.opacity = 1 if shown else 0
 
     def _render_recent(self, recent):
-        keys = tuple((f.key, f.outcome) for f in recent)
-        if keys == self._recent_keys:
-            return
-        self._recent_keys = keys
-        self.recent_card.clear_widgets()
-        for finished in recent:
-            row = FileRow()
-            row.show_finished(finished)
-            self.recent_card.add_widget(row)
+        self.recent_list.show(recent)
         shown = bool(recent)
         self.recent_title.opacity = 1 if shown else 0
         self.recent_title.height = dp(28) if shown else 0
@@ -333,4 +409,5 @@ class BackupScreen(Page):
         return self.go_back()
 
 
-__all__ = ["BackupScreen", "FileRow", "speed_text", "time_left_text"]
+__all__ = ["BackupScreen", "FileRow", "FinishedList", "speed_text",
+           "time_left_text"]

@@ -25,9 +25,11 @@ Three rules this module keeps, all learned the hard way on device:
 
 import os
 
-from kivy.utils import platform
+# Kivy's own test, without importing Kivy: the backup process does without.
+IS_ANDROID = "ANDROID_ARGUMENT" in os.environ
 
-IS_ANDROID = platform == "android"
+# Where the classes in tools/android/java live.
+_JAVA = "org.onephoto.onephoto."
 
 # WallpaperManager.FLAG_SYSTEM / FLAG_LOCK.
 WALLPAPER_HOME = 1
@@ -46,11 +48,27 @@ def prepare():
     if not IS_ANDROID or _J:
         return
     from jnius import autoclass
+    for name in ("BackupService", "BackupSchedule", "Editors",
+                 "VideoPlayerActivity"):
+        _J[name] = autoclass(_JAVA + name)
     _J["PythonActivity"] = autoclass("org.kivy.android.PythonActivity")
     try:
         _J["FileProvider"] = autoclass("androidx.core.content.FileProvider")
     except Exception:                                  # noqa: BLE001
         _J["FileProvider"] = None
+
+
+def prepare_service():
+    """The backup process's prepare(): no activity there.  Returns the
+    Java side it works for."""
+    from jnius import autoclass
+    for name in ("BackupHost", "BackupSchedule"):
+        _J[name] = autoclass(_JAVA + name)
+    return _J["BackupHost"]
+
+
+def set_service_context(context):
+    _J["context"] = context
 
 
 def _autoclass(name):
@@ -65,6 +83,8 @@ def _activity():
 
 
 def _context():
+    if "context" in _J:
+        return _J["context"]             # the backup process
     from jnius import cast
     return cast("android.content.Context", _activity())
 
@@ -131,21 +151,55 @@ def share_file(path, mime, title="Share picture"):
         return False
 
 
-def open_file(path, mime, edit=False):
-    """Open a local file in another app: a viewer, or an editor if ``edit``."""
+def open_file(path, mime):
+    """Open a local file in another app that can show it."""
     if not IS_ANDROID:
         return _desktop_open(path)
     try:
         intent_cls = _autoclass("android.content.Intent")
         uri = _content_uri(path)
-        action = intent_cls.ACTION_EDIT if edit else intent_cls.ACTION_VIEW
-        intent = intent_cls(action)
+        intent = intent_cls(intent_cls.ACTION_VIEW)
         intent.setDataAndType(uri, mime)
-        flags = intent_cls.FLAG_GRANT_READ_URI_PERMISSION
-        if edit:
-            flags |= intent_cls.FLAG_GRANT_WRITE_URI_PERMISSION
-        intent.addFlags(flags)
-        _start(_chooser(intent, "Edit with" if edit else "Open with"))
+        intent.addFlags(intent_cls.FLAG_GRANT_READ_URI_PERMISSION)
+        _start(_chooser(intent, "Open with"))
+        return True
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def editors(path, mime, exact=False):
+    """(component, label) of each app that supports editing this file.
+
+    ``exact`` leaves out apps that only claim "any image"; see Editors.java.
+    """
+    if not IS_ANDROID:
+        return []
+    try:
+        found = _J["Editors"].find(_context(), _content_uri(path), mime,
+                                   bool(exact))
+        pairs = [tuple(line.split("\t", 1)) for line in found or []]
+    except Exception:                                  # noqa: BLE001
+        return []
+    return sorted(pairs, key=lambda pair: pair[1].casefold())
+
+
+def edit_file(path, mime, component):
+    """Open the file in the editor picked from :func:`editors`."""
+    if not IS_ANDROID:
+        return _desktop_open(path)
+    try:
+        _J["Editors"].edit(_context(), _content_uri(path), mime, component)
+        return True
+    except Exception:                                  # noqa: BLE001
+        return False
+
+
+def play_video(source, title):
+    """Play an https address or a local file in the app's own player."""
+    if not IS_ANDROID:
+        return _desktop_open(source)
+    try:
+        _J["VideoPlayerActivity"].start(_context(), source, title)
         return True
     except Exception:                                  # noqa: BLE001
         return False
@@ -220,9 +274,9 @@ def media_permissions():
 def has_media_permission():
     if not IS_ANDROID:
         return True
-    perms = _permission_module()
     # Images are what matters; videos are backed up when allowed too.
-    return perms.check_permission(media_permissions()[0])
+    # Asked of the context, not p4a's helper: that needs an activity.
+    return _context().checkSelfPermission(media_permissions()[0]) == 0
 
 
 def needs_write_permission():
@@ -251,6 +305,18 @@ def request_permissions(names, callback):
     _permission_module().request_permissions(list(names), done)
 
 
+def has_video_permission():
+    """Videos have a grant of their own from Android 13."""
+    return (not IS_ANDROID or sdk_int() < 33 or _context().checkSelfPermission(
+        "android.permission.READ_MEDIA_VIDEO") == 0)
+
+
+def has_notification_permission():
+    """Showing notifications needs a grant from Android 13."""
+    return (not IS_ANDROID or sdk_int() < 33 or _context().checkSelfPermission(
+        "android.permission.POST_NOTIFICATIONS") == 0)
+
+
 def is_metered():
     """True on mobile data or a hotspot; False on Wi-Fi and the desktop."""
     if not IS_ANDROID:
@@ -266,9 +332,24 @@ def is_metered():
         return False
 
 
+# ------------------------------------------------------ background backup
+def start_backup(modes):
+    """Run ``modes`` (background.py) in the backup process; any thread."""
+    _J["BackupService"].start(_context(), int(modes))
+
+
+def schedule_backups(automatic, wifi_only):
+    _J["BackupSchedule"].apply(_context(), bool(automatic), bool(wifi_only))
+
+
+def forget_backups():
+    _J["BackupSchedule"].forget(_context())
+
+
 # ---------------------------------------------------- saving to the gallery
 def save_to_gallery(src_path, name, mime, album="OnePhoto"):
-    """Copy a file into the phone's Pictures/<album>.  Blocking.
+    """Copy a file into the phone's Pictures/<album>, or a video into
+    Movies/<album>.  Blocking.
 
     Returns the folder it landed in, as the user would see it.  Android 10
     and later go through MediaStore, which needs no permission; earlier
@@ -286,9 +367,14 @@ def _save_mediastore(src_path, name, mime, album):
     integer = _autoclass("java.lang.Integer")
     resolver = _context().getContentResolver()
 
+    if mime.startswith("video/"):
+        first = (_autoclass("android.provider.MediaStore$Video$Media"),
+                 "Movies/" + album)
+    else:
+        first = (_autoclass("android.provider.MediaStore$Images$Media"),
+                 "Pictures/" + album)
     targets = [
-        (_autoclass("android.provider.MediaStore$Images$Media"),
-         "Pictures/" + album),
+        first,
         # MediaStore refuses MIME types it does not know in the image table
         # (camera RAW files, mostly); Downloads takes anything.
         (_autoclass("android.provider.MediaStore$Downloads"),
@@ -330,15 +416,17 @@ def _save_mediastore(src_path, name, mime, album):
 def _save_legacy(src_path, name, mime, album):
     env = _autoclass("android.os.Environment")
     scanner = _autoclass("android.media.MediaScannerConnection")
+    video = mime.startswith("video/")
     base = env.getExternalStoragePublicDirectory(
-        env.DIRECTORY_PICTURES).getAbsolutePath()
+        env.DIRECTORY_MOVIES if video
+        else env.DIRECTORY_PICTURES).getAbsolutePath()
     folder = os.path.join(base, album)
     os.makedirs(folder, exist_ok=True)
     target = unique_path(folder, name)
     with open(src_path, "rb") as src, open(target, "wb") as out:
         _copy(src, out)
     scanner.scanFile(_context(), [target], [mime], None)
-    return "Pictures/" + album
+    return ("Movies/" if video else "Pictures/") + album
 
 
 def unique_path(folder, name):
@@ -415,25 +503,6 @@ def bind_back(handler):
 
     register()
     return True
-
-
-def gesture_edges():
-    """(left, right) widths in pixels of the screen edges where a swipe is
-    Android's back gesture, or None when that cannot be read.
-
-    Zero on both sides with three-button navigation.  Android 10 and later.
-    """
-    if not IS_ANDROID or sdk_int() < 29:
-        return None
-    try:
-        insets = _activity().getWindow().getDecorView() \
-            .getRootWindowInsets()
-        if insets is None:
-            return None
-        edges = insets.getSystemGestureInsets()
-        return int(edges.left), int(edges.right)
-    except Exception:                                  # noqa: BLE001
-        return None
 
 
 def move_to_back():
@@ -651,13 +720,14 @@ def query_media(bucket_ids):
     return entries
 
 
-__all__ = ["IS_ANDROID", "WALLPAPER_HOME", "WALLPAPER_LOCK", "WALLPAPER_BOTH",
+__all__ = ["editors", "edit_file", "play_video", "has_video_permission",
+           "IS_ANDROID", "WALLPAPER_HOME", "WALLPAPER_LOCK", "WALLPAPER_BOTH",
            "prepare", "sdk_int", "cache_dir", "share_file", "open_file",
            "set_as", "set_wallpaper", "media_permissions",
            "has_media_permission", "needs_write_permission",
            "has_write_permission", "request_permissions", "is_metered",
            "save_to_gallery", "unique_path", "launch_intent",
-           "bind_new_intent", "bind_back", "move_to_back", "gesture_edges",
+           "bind_new_intent", "bind_back", "move_to_back",
            "shared_uris",
            "mark_handled", "describe_uri", "open_uri", "query_media_folders",
            "query_media"]

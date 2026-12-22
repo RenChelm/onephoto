@@ -34,11 +34,14 @@ DEFAULTS = {
     "start_folder_name": "OneDrive",
     "start_folder_path": "/",
     "thumb_cache_mb": 300,
-    # How every listing is ordered; one of sorting.SORT_ORDERS.
-    "sort_order": "name",
-    # Photos view: subfolders holding pictures (at any depth) go ahead of
-    # those without any; the sort order applies within each group.
-    "pictures_first": True,
+    # How folders are ordered, and how pictures and videos are; each one
+    # of sorting.SORT_ORDERS.  (Versions with one order for both saved it
+    # as "sort_order", in every settings file: hence the new names.)
+    "folder_sort": "name",
+    "media_sort": "newest",
+    # Photos view: folders with no pictures at any depth go last.  Off, so
+    # that folders are simply A to Z.
+    "empty_folders_last": False,
     # Albums (folders) left out of the photo grid: id -> {"name", "path"}.
     # The name and path are kept so Settings can list them offline.
     "hidden_albums": {},
@@ -58,7 +61,8 @@ DEFAULTS = {
     "quota_cache": {},
     # Record timings to onephoto/perf.py's log (Settings > Diagnostics).
     "perf_log": False,
-    # Run a backup of the chosen folders whenever the app opens.
+    # Back the chosen folders up whenever the app opens and, on Android,
+    # in the background too: about hourly and when a picture is added.
     "backup_auto": True,
     # ...but only when the connection is not metered.  "Back up now" always
     # runs, whatever the connection.
@@ -159,6 +163,42 @@ class Config:
         hidden = self.hidden_albums
         hidden.pop(item_id, None)
         self.set("hidden_albums", hidden)
+
+    # -- folders moved or renamed ------------------------------------------
+    def relocate(self, old, new):
+        """The OneDrive folder at ``old`` is at ``new`` now: follow it."""
+        def moved(path):
+            if not path or not old or old == "/":
+                return path
+            if path.casefold() == old.casefold():
+                return new
+            if path.casefold().startswith(old.casefold() + "/"):
+                return new + path[len(old):]
+            return path
+
+        changes = {}
+        for key in ("backup_root", "start_folder_path"):
+            path = self.get(key)
+            if moved(path) != path:
+                changes[key] = moved(path)
+                if key == "start_folder_path":
+                    changes["start_folder_name"] = \
+                        changes[key].rsplit("/", 1)[-1]
+        folders = self.backup_folders
+        for fid, entry in list(folders.items()):
+            dest = entry.get("dest")
+            if moved(dest) != dest:
+                folders[fid] = dict(entry, dest=moved(dest))
+                changes["backup_folders"] = folders
+        hidden = self.hidden_albums
+        for item_id, entry in list(hidden.items()):
+            path = entry.get("path")
+            if moved(path) != path:
+                hidden[item_id] = {"name": moved(path).rsplit("/", 1)[-1],
+                                   "path": moved(path)}
+                changes["hidden_albums"] = hidden
+        if changes:
+            self.update(**changes)
 
     # -- backup folders ---------------------------------------------------
     @property

@@ -22,12 +22,12 @@ from kivy.graphics import Color, Rectangle
 from kivy.metrics import dp
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.scrollview import ScrollView
 
 from .. import theme as T
 from ..device import plural
 from ..transfers import safe_filename
 from .base import BottomSheet, Page
+from .scrolling import scroll_view
 from .settings import PICK_FOLDER_DEST
 from .widgets import (Body, EmptyState, Icon, IconButton, ProgressStrip,
                       RoundedButton, TickBox, Toast, TopBar)
@@ -137,7 +137,7 @@ class DeviceFoldersScreen(Page):
         self.content = BoxLayout()
         root.add_widget(self.content)
 
-        self.scroll = ScrollView(do_scroll_x=False)
+        self.scroll = scroll_view()
         self.list = BoxLayout(orientation="vertical", size_hint_y=None,
                               padding=(0, dp(4)))
         self.list.bind(minimum_height=self.list.setter("height"))

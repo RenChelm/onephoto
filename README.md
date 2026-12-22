@@ -15,13 +15,14 @@ or straight from Samsung Gallery's share sheet.
 as a list; tap a folder to open it, tap a picture to view it full screen.
 
 **Photos** — the same folder as a vertically scrolling, three-per-row grid
-of rounded squares. Its subfolders come first, each tile covered by a picture
-from inside it with the folder's name underneath and how many pictures it
-holds -- its own and those in all of its subfolders, at any depth. Counts
-climb ("40+ photos") while a large folder is still being counted. Folders
-that hold pictures come first and empty ones last, each group in the chosen
-sort order; **Settings → Folders with pictures first** turns that off. Its own
-pictures follow straight after, starting on a fresh row. Tap a picture to
+of rounded squares. Its subfolders come first, A to Z, each tile covered by
+the newest picture from inside it with the folder's name underneath and how
+many pictures and videos it holds -- its own and those in all of its
+subfolders, at any depth. Opening it shows that same number above the grid.
+Counts climb ("40+ photos") while a large folder is still being counted.
+**Settings → Empty folders last** puts folders with nothing to show at the
+end instead. Its own pictures and videos follow straight after, newest
+first, starting on a fresh row; videos carry a play badge. Tap a picture to
 view it, or a subfolder to go into it, exactly as in Folders.
 
 Switch between the modes with the toggle under the title bar: it only
@@ -30,14 +31,16 @@ remembered.
 
 ## Sorting
 
-The sort button at the right of the view toggle (also in the ⋮ menu and in
-Settings) offers **Name (A to Z)**, **Name (Z to A)**, **Newest first** and
-**Oldest first**. Names sort the way people read them: case and accents are
-ignored and numbers compare by value, so `IMG_9` comes before `IMG_10`.
-Dates use the time a picture was taken when OneDrive knows it. The order
-applies to both views -- in the photo grid to the subfolders and the
-pictures separately, subfolders always first -- and to the viewer, which
-pages through pictures in the same order as the grid.
+Folders and pictures are ordered separately, in both views and in folders
+that hold both: **folders A to Z**, **pictures and videos newest first**,
+folders always ahead. The sort button at the right of the view toggle (also
+in the ⋮ menu and in Settings) changes either to **Name (A to Z)**, **Name
+(Z to A)**, **Newest first** or **Oldest first**. Names sort the way people
+read them: case and accents are ignored and numbers compare by value, so
+`IMG_9` comes before `IMG_10`. Dates are when a picture was taken if
+OneDrive knows that, and otherwise the file's own date, not the day it was
+uploaded. The viewer pages through pictures and videos in the same order as
+the grid. Files that are neither follow them in Folders view.
 
 ## Hiding albums
 
@@ -48,16 +51,52 @@ Folders view still shows everything, the way a phone's file manager still
 shows folders its gallery hides. The same long press in Folders view offers
 *Hide from Photos view* too.
 
+## Managing files and folders
+
+Long-press anything, in either view, for **Rename**, **Move to**, **Copy
+to**, **Details** and **Delete**; in the viewer they are on the bar and
+under **More**. **Select** picks several to move, copy, download or delete
+together. **New folder** is in the ⋮ menu and, as a **+**, in the screen
+that chooses where to move or copy to.
+
+* **Delete always asks**, and only moves things to OneDrive's recycle bin.
+  A folder takes what is inside it along.
+* **Nothing is replaced.** A move or rename onto a name that is taken is
+  refused; a copy gets a number after its name.
+* **Settings follow a folder** that is moved or renamed in the app: the
+  startup folder, hidden albums and where backups go.
+* A sign-in that can only read is asked to approve changes first.
+
+**Details** shows name, type, size, location, dates, and for pictures and
+videos the resolution, length, camera and exposure where OneDrive has them.
+
+## Videos
+
+Videos are backed up, listed, counted and ordered with the pictures. Tap
+one, then its play button: it streams in the app's own player, with
+controls and in any orientation, or plays from the phone if it was already
+downloaded. What can be played is what the phone has decoders for; *Open in
+another app* is there for the rest.
+
+## Zooming
+
+Two fingers zoom a picture up to eight times, about where they are; one
+finger then moves it about, and a double tap zooms in and out. Back zooms
+out first. A sharper render is fetched once zoomed in.
+
 ## Doing things with a picture
 
-The bar along the bottom of the viewer, and the long-press menu on any
-picture, offer:
+The bar along the bottom of the viewer (with **More**), and the long-press
+menu on any file, offer:
 
 * **Share** -- Android's share sheet, with the original file.
 * **Open in** -- any app that views pictures: Samsung Gallery, Google Photos
   and so on.
-* **Edit** -- any app that edits pictures: Samsung's photo editor,
-  Snapseed... The editor saves its result itself; nothing is written back to
+* **Edit** -- only the apps that say they can edit this kind of file,
+  going by its real format: apps that merely accept any file are left out,
+  and for GIF, TIFF and RAW so are editors that do not name that format
+  (Samsung's photo editor, Snapseed... for an ordinary photo). Android has
+  only each app's word for what it supports. The editor saves its result itself; nothing is written back to
   OneDrive.
 * **Download** -- saves the original into the phone's *Pictures/OnePhoto*,
   where the gallery shows it. Long-press an album for *Download N photos*,
@@ -81,14 +120,34 @@ Settings), with one subfolder per phone album -- *Camera*, *Screenshots*,
 choose **Back up to OneDrive**. OnePhoto copies them into a private outbox
 straight away -- the permission to read shared files only lasts while the
 app is open -- and uploads from there. If the upload is interrupted, what is
-left goes up the next time the app runs.
+left goes up on a later backup, which on Android does not need the app open.
 
 **Chosen folders**: **Settings → Folders on this phone** lists every folder
 on the phone that holds pictures or videos; tick the ones to back up. Then
-**Back up now**, or leave **Back up when OnePhoto opens** on and new pictures
-go up whenever the app is opened (at most every ten minutes, and by default
-only on Wi-Fi). The first visit to that screen asks for Android's *Photos and
-videos* permission.
+**Back up now**, or leave **Back up automatically** on and new pictures go
+up by themselves, by default only on Wi-Fi. The first visit to that screen
+asks for Android's *Photos and videos* permission: allow **all** of them, as
+Android takes access to only some away when the app closes.
+
+**With the app closed** (Android; on the desktop the setting reads *Back up
+when OnePhoto opens* and that is all it does):
+
+* a backup started in the app -- **Back up now**, the automatic one as it
+  opens, or a share -- carries on when the app is left or swiped away, with
+  a notification that shows its progress and has a **Stop**;
+* Android starts automatic backups itself: within a few minutes of a new
+  picture, and about every hour, also after the phone restarts. It picks
+  the exact moment, and waits for Wi-Fi if *Only on Wi-Fi* is on;
+* those runs get about ten minutes each. What is left is taken up again a
+  minute or so later, big videos from the last 10 MiB piece that arrived;
+* when a backup needs you -- to sign in again, or to allow photos -- a
+  notification says so.
+
+**Stop** ends the current backup, not automatic backups: switch those off in
+Settings. Android runs nothing for an app that was force-stopped until it
+is opened again, and gives apps it has put to sleep little or no time: on a
+Samsung phone, if backups are late or missing, set OnePhoto's **Battery** to
+**Unrestricted** and keep it out of **Sleeping apps**.
 
 Ticking a folder asks where in OneDrive it should go: the usual backup
 folder (*/Pictures/OnePhoto Backup/Camera*), or a OneDrive folder of your
@@ -234,13 +293,17 @@ tools/build-apk.sh                         # APK lands in bin/
 tools/build-apk.sh debug deploy run        # build, install and start on a device
 ```
 
-Three Android pieces live in `tools/android/` and are wired up from
+The Android pieces live in `tools/android/` and are wired up from
 `buildozer.spec`: `intent_filters.xml` puts the app in the share sheet as
-*Back up to OneDrive*; `p4a_hook.py` adds a FileProvider to the manifest
-(python-for-android's template has no option for a `<provider>`), which is
-how Share, Open in, Edit and "Set as" hand files to other apps; and the
-spec pulls in `androidx.core` for that provider. The spec also explains each
-permission the app asks for.
+*Back up to OneDrive*; `java/` is the Java half of backing up with the app
+closed, plus the video player, the list of editors and the filter that
+keeps a back swipe's first touches from the app; `p4a_hook.py` declares
+those services and the player, routes touches through the filter, has the activity
+unpack the Python code under a lock it shares with them, and adds a
+FileProvider to the manifest (python-for-android's template has no option
+for a `<provider>`), which is how Share, Open in, Edit and "Set as" hand
+files to other apps; and the spec pulls in `androidx.core` for that
+provider. The spec also explains each permission the app asks for.
 
 Use the script rather than calling buildozer directly. p4a re-runs
 `python -m venv venv` over its build venv at the start of every build, which
@@ -289,7 +352,7 @@ sudo apt install -y git zip unzip openjdk-17-jdk autoconf libtool libtool-bin \
 Both run headless against a fake OneDrive and never touch the network:
 
 ```sh
-kivyenv/bin/python tools/selftest.py          # 251 functional checks
+kivyenv/bin/python tools/selftest.py          # 372 functional checks
 kivyenv/bin/python tools/preview.py preview/  # screenshots of every screen
 kivyenv/bin/python tools/make_assets.py       # regenerate icon + presplash
 ```
@@ -299,6 +362,7 @@ kivyenv/bin/python tools/make_assets.py       # regenerate icon + presplash
 ```
 main.py                 app shell, screen manager, Android back key,
                         incoming shares, automatic backup
+backupservice.py        entry point of Android's backup process
 onephoto/
   auth.py               OAuth device code flow, token cache and refresh,
                         granted scopes (read-only vs. write)
@@ -309,8 +373,12 @@ onephoto/
   driveindex.py         the drive's tree kept on the device through Graph's
                         change feed: listings and picture counts from memory
   sorting.py            the sort orders and natural name order
+  media.py              what counts as a picture or a video; real formats
   transfers.py          full-size originals on demand; saving to the phone
   backup.py             the backup worker: outbox, chosen folders, dedupe
+  background.py         backup with the app closed: the app's side of it
+  worker.py             ...and the backup process's side
+  locks.py              locks and files the two processes share
   localmedia.py         the phone's own folders (MediaStore / a directory)
   droid.py              everything pyjnius: intents, FileProvider URIs,
                         wallpaper, MediaStore, permissions
@@ -321,8 +389,12 @@ onephoto/
   theme.py              the dark palette and metrics
   ui/
     browser.py          the main screen: both view modes
-    viewer.py           full-screen pager with double-tap zoom and actions
-    actions.py          share / open / edit / download / wallpaper
+    viewer.py           full-screen pager with zoom, video and actions
+    actions.py          share / open / edit / play / download / wallpaper
+    manage.py           move / copy / rename / delete / new folder
+    dialogs.py          confirmation, name entry, details
+    scrolling.py        scrolling that survives time away from the app
+    touches.py          telling a touch Android took away
     settings.py         settings and the folder picker
     devicefolders.py    choosing phone folders to back up
     login.py            device-code sign-in (and approving write access)
@@ -330,7 +402,8 @@ onephoto/
     widgets.py          icons, rounded images, bars, buttons, toasts
     base.py             screen base class and the bottom sheet
 tools/                  offline preview, self-test, asset generation
-  android/              share-sheet intent filters, FileProvider build hook
+  android/              share-sheet intent filters, the Java (backup, video
+                        player, touch filter, editors), the build hook
 ```
 
 Some details worth knowing:
@@ -415,16 +488,17 @@ itself at 2 MB. Lines look like:
 
 ## Limits
 
-* Backup adds files; nothing in the app renames, moves or deletes anything in
-  OneDrive or on the phone.
-* Backup runs while the app is open (and for a while after it goes to the
-  background). There is no background service, so a phone that never opens
-  the app never backs up; shared items left in the outbox go up next time.
-* Videos are listed in folder mode and backed up, but are not playable in the
-  viewer.
+* Backup only ever adds files, and the app never changes or deletes files
+  on the phone. What you delete or move in OneDrive is not uploaded again by
+  backup, unless the app has been reinstalled since.
+* Android decides when backups in the background run, so "about hourly"
+  can be several hours for an app that is rarely opened or on a low battery.
+  On the desktop, backup runs only while the app is open.
+* Moving and copying work within your own OneDrive.
 * The self-test and preview run the Android-only code (`droid.py`) through
-  its desktop fallbacks; sharing, MediaStore, the wallpaper and incoming
-  shares are only exercised on a device.
+  its desktop fallbacks; sharing, MediaStore, the wallpaper, incoming
+  shares, the video player, the editor list and back swipes are only
+  exercised on a device.
 
 ## License
 
