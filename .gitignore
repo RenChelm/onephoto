@@ -16,6 +16,8 @@ bin/
 *.apk
 *.aab
 *.keystore
+*.jks
+*.p12
 
 # --- Generated screenshots and Kivy runtime state ---
 preview/
@@ -26,6 +28,8 @@ preview/
 #     the real copies live in the platform user data dir) ---
 token.json
 settings.json
+drive_index.db
+.env
 thumbs/
 
 # --- Editors / OS ---
