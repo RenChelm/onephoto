@@ -73,6 +73,14 @@ android.enable_androidx = True
 p4a.hook = tools/android/p4a_hook.py
 
 android.api = 34
+
+# Buildozer 1.6.0 otherwise tries to install the newest build tools, and fails
+# when that is a preview (it looks for "38.0.0rc2" instead of "38.0.0-rc2").
+# With this on, the SDK packages are installed by hand, and again if
+# android.api changes:
+#   SDK=~/.buildozer/android/platform/android-sdk
+#   $SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" "platforms;android-34"
+android.skip_update = True
 android.minapi = 24
 android.ndk_api = 24
 android.archs = arm64-v8a, armeabi-v7a

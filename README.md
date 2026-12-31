@@ -273,24 +273,31 @@ default when testing.
 On a desktop, for development:
 
 ```sh
-python3.12 -m venv kivyenv && kivyenv/bin/pip install -r requirements.txt
-ONEPHOTO_CLIENT_ID=your-application-client-id kivyenv/bin/python main.py
+uv sync
+ONEPHOTO_CLIENT_ID=your-application-client-id uv run main.py
 ```
 
-Use Python 3.12 for `kivyenv`, whatever the system's `python3` is: Kivy 2.3.1
-and the Cython 0.29 that python-for-android's recipes need are what this
-project is built and tested with, and both predate 3.14. A venv only links to
-the interpreter that made it, so when the OS upgrades that interpreter to a
-new minor version the venv silently breaks (`No module named 'kivy'`). A
-uv-managed Python (`uv python install 3.12`) avoids that, because the OS never
-upgrades it.
+[uv](https://docs.astral.sh/uv/) downloads Python 3.12 and puts everything in
+`.venv`; `uv run` uses it without activating anything. The project stays on
+3.12 whatever the system's `python3` is: Kivy 2.3.1 and the Cython 0.29 that
+python-for-android's recipes need are what it is built and tested with, and
+both predate 3.14. The OS never upgrades uv's Python, so an OS update cannot
+break the environment.
 
 Building the Android package:
 
 ```sh
-kivyenv/bin/pip install buildozer Cython   # Cython<3; p4a recipes need it
 tools/build-apk.sh                         # APK lands in bin/
 tools/build-apk.sh debug deploy run        # build, install and start on a device
+```
+
+The first build on a new machine downloads the Android SDK, then stops because
+the build tools are missing. Install them, then build again (`buildozer.spec`
+explains why, next to `android.skip_update`):
+
+```sh
+SDK=~/.buildozer/android/platform/android-sdk
+$SDK/tools/bin/sdkmanager --sdk_root=$SDK "build-tools;34.0.0" "platforms;android-34"
 ```
 
 The Android pieces live in `tools/android/` and are wired up from
@@ -306,31 +313,22 @@ files to other apps; and the spec pulls in `androidx.core` for that
 provider. The spec also explains each permission the app asks for.
 
 Use the script rather than calling buildozer directly. p4a re-runs
-`python -m venv venv` over its build venv at the start of every build, which
-on the second and later runs re-seeds ensurepip's pip over whatever the last
-run installed. The two releases are shaped differently — pip 25.3 ships
+`python -m venv venv` over its build venv at the start of every build, once for
+each architecture, which every time after the first re-seeds ensurepip's pip
+over whatever was installed. The two releases are shaped differently — pip 25.3 ships
 `build_env.py` as a module, pip 26.x ships `build_env/` as a package — so the
 leftover package directory shadows the module and pip imports half of each,
 dying with `ImportError: cannot import name 'BuildDependencyInstallError'`.
-The first build succeeds and every rebuild fails. The script deletes that
+The script deletes that
 venv, and additionally pins pip to the version `ensurepip` bundles so p4a's
-`pip install -U pip` becomes a no-op and the two releases can never mix. It
-also puts `kivyenv/bin` on PATH, which is where buildozer finds `cython`.
+`pip install -U pip` becomes a no-op and the two releases can never mix. A
+first build has no `ensurepip` to ask yet, so if it fails the script pins pip
+and tries once more.
 
-The script exports `VIRTUAL_ENV` too, for a trap worth knowing about if you
-ever do call buildozer yourself. Buildozer decides whether it is inside a
-virtualenv purely by looking for that variable, which only `activate` sets --
-running `kivyenv/bin/buildozer` directly leaves it unset. Believing itself
-outside a venv, buildozer installs p4a's build dependencies with `pip install
---user`, and pip refuses a `--user` install from inside a venv:
-
-```
-ERROR: Can not perform a '--user' install. User site-packages are not
-visible in this virtualenv.
-```
-
-Exporting the variable makes the script work from an unactivated shell.
-Calling buildozer by hand needs `source kivyenv/bin/activate` first.
+The script starts buildozer with `uv run`, which also puts `cython` on PATH
+and sets `VIRTUAL_ENV`. Buildozer decides whether it is inside a virtualenv
+purely by looking for that variable; without it, it installs p4a's build
+dependencies with `pip install --user`, which pip refuses inside a venv.
 
 `charset-normalizer` is capped at `<3.4` in the requirements for a related
 reason: p4a resolves dependencies against Android platform tags, so it picks
@@ -347,14 +345,27 @@ sudo apt install -y git zip unzip openjdk-17-jdk autoconf libtool libtool-bin \
     libssl-dev ccache
 ```
 
+## Testing on the Android emulator
+
+```sh
+tools/emulator/setup_emulator.sh              # once: installs a Pixel 9 emulator, no Android Studio needed
+tools/emulator/install_desktop_launchers.sh   # once: adds an "OnePhoto (Emulator)" desktop icon
+tools/emulator/run_on_emulator.sh             # boots it, installs the newest APK in bin/ and shows the logs
+```
+
+`--build` builds the APK first and `--fresh` uninstalls the app first, wiping
+its data. Ctrl+C stops the logs and leaves the emulator running. Closing the
+emulator also closes the terminal the desktop icon opened. The emulator lives
+in `~/Android/Sdk`, where Android Studio would put it.
+
 ## Development harnesses
 
 Both run headless against a fake OneDrive and never touch the network:
 
 ```sh
-kivyenv/bin/python tools/selftest.py          # 372 functional checks
-kivyenv/bin/python tools/preview.py preview/  # screenshots of every screen
-kivyenv/bin/python tools/make_assets.py       # regenerate icon + presplash
+uv run tools/selftest.py          # 372 functional checks
+uv run tools/preview.py preview/  # screenshots of every screen
+uv run tools/make_assets.py       # regenerate icon + presplash
 ```
 
 ## How it is put together
